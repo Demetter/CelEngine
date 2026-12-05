@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+celengine/weights/*
+!celengine/weights/v5_qc_weights.json

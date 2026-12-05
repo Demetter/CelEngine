@@ -1,0 +1,165 @@
+<p align="center">
+  <img src="assets/banner.png" alt="CelEngine" width="100%">
+</p>
+
+<p align="center">
+  Builds training pairs for anime upscalers from a Blu-ray and an older release of the same title
+  (DVD, LaserDisc, VHS or TV capture).
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/python-3.12-1f6feb?style=flat-square" alt="Python 3.12">
+  <img src="https://img.shields.io/badge/GPU-NVIDIA%20CUDA-3fb950?style=flat-square" alt="NVIDIA CUDA">
+  <img src="https://img.shields.io/badge/platform-Windows-8b949e?style=flat-square" alt="Windows">
+  <img src="https://img.shields.io/badge/license-Apache--2.0-8b949e?style=flat-square" alt="Apache-2.0">
+</p>
+
+<p align="center">
+  <a href="#requirements">Requirements</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#for-llm-agents">For LLM agents</a> ·
+  <a href="#output">Output</a> ·
+  <a href="#license">License</a> ·
+  <a href="#credits">Credits</a>
+</p>
+
+<p align="center">
+  <img src="assets/demo.png" alt="Two output pairs: older copy, aligned Blu-ray, outlines of both overlaid, and a zoom" width="100%">
+  <br>
+  <sub>Two output pairs. DVD tile (256 px, shown at 2×), Blu-ray tile (512 px), and the outlines of both laid over each other.</sub>
+</p>
+
+CelEngine takes the two video files as they are. It finds each shot of the older release in the Blu-ray,
+picks the matching drawing, aligns the Blu-ray frame to it, and writes 512 px Blu-ray tiles with matching
+256 px tiles of the older release. When the older release's frame is a blend of two drawings, the frame
+before and the frame after it are tried instead. Text that is in one copy only, borders and repeated tiles
+are left out. An optional last step cleans the Blu-ray tiles and corrects colour fringing at line edges
+(red and blue shifted against green, and warm rims).
+
+## Requirements
+
+- Windows with an NVIDIA GPU (CUDA)
+- Python 3.12
+- `ffmpeg` and `ffprobe` on the path. The fast scan uses NVDEC and `scale_cuda`; pass `--no-nvdec` to decode on the CPU.
+- Python packages, see `requirements.txt`: `torch`, `numpy`, `opencv-python`, `safetensors`, `triton-windows`
+- **Optional (only for `--clean` / `clean`):** [VSR-Dataset-Creator](https://github.com/bendelmusic/VSR-Dataset-Creator) by Bendel
+  with its three model files (`1x_bndl_animedenoise_v3.safetensors`, `prism_h264_scunet.safetensors`, `2x_bndl_anicc.safetensors`).
+  Install it in your environment or set `CELENGINE_VSR_DIR=/path/to/VSR-Dataset-Creator`. It is loaded lazily only when
+  cleaning is requested, so `build`, `batch`, `collect`, `defringe`, `queue`, `status`, `match`, `qc` and `guide` all work
+  without it.
+
+Downloaded automatically on first run (into `celengine/weights/` and `torch.hub` cache):
+- SEA-RAFT-M weights (`searaft_spring_m.safetensors`)
+- SparK ConvNeXt-Small weights (`convnextS_1kpretrained_official_style.pth`, SHA-256 verified)
+- DINOv2-with-Registers (`dinov2_vits14_reg` via `torch.hub`)
+
+Tested with Python 3.12.10, torch 2.11.0+cu128, numpy 2.5.4, opencv-python 5.1.0.95, safetensors 0.8.0,
+triton-windows 3.7.1 and ffmpeg 8.1.1 on an RTX 5090.
+
+Environment variables, all optional:
+
+| Variable | Use |
+| :-- | :-- |
+| `CELENGINE_VSR_DIR` | Folder of VSR-Dataset-Creator, when it is not installed in the environment |
+| `CELENGINE_CONVNEXT_WEIGHTS` | Path of an existing ConvNeXt weights file, used in place of the download |
+| `CELENGINE_EXPORTS_DIR` | Exports folder for `qc` and `bench` when `--root` is not given (default `exports`) |
+| `CELENGINE_QC_OUT` | Output folder for `qc` when `--out` is not given (default `qc_v5`) |
+
+## Usage
+
+Run Python with `-I`.
+
+One film or episode:
+
+```powershell
+python -I celengine_cli.py build "bluray.mkv" "dvd.mkv" --out "exports\show_ep01" --name show_ep01 --contact-sheet --resume
+```
+
+Add `--analog` for LaserDisc or VHS, and `--clean` to clean the Blu-ray tiles in the same run.
+
+A whole library:
+
+```powershell
+python -I celengine_cli.py queue --out jobs.json --hr-dir "D:\BD\Show" --lr-dir "D:\DVD\Show" --show show
+python -I celengine_cli.py queue --out jobs.json --append --pair film_ld "D:\BD\film.mkv" "D:\LD\film.mkv" --analog
+python -I celengine_cli.py batch jobs.json --out-root "exports" --resume
+python -I celengine_cli.py collect --input "exports" --out "final_train" --clean --hardlink --resume
+```
+
+`queue` pairs the files of two folders by episode number and checks them with `ffprobe`.
+`batch` runs every job with the models loaded once; a job that fails does not stop the others.
+`collect` removes tiles repeated across episodes (openings, endings) and then cleans only what is left,
+so leave `--clean` off `batch`.
+
+`jobs.json`:
+
+```json
+[{"name": "show_ep01", "hr_video": "D:/BD/ep01.mkv", "lr_video": "D:/DVD/ep01.mkv", "analog": false}]
+```
+
+Optional keys per job: `scale`, `tile_size`, `tiles_per_frame`, `burst_radius`, `max_shots`, `no_auto_crop`.
+
+| Command | What it does |
+| :-- | :-- |
+| `build <hr> <lr> --out <dir>` | Full run for one pair of files |
+| `queue --out <jobs.json>` | Make or extend a job list from folders, single pairs or existing exports |
+| `batch <jobs.json> --out-root <dir>` | Run a job list |
+| `collect --input <dir> --out <dir>` | Merge exports into `hr/` and `lr/`, drop cross-episode repeats |
+| `clean <dir> --out <dir>` | Clean Blu-ray tiles of an existing export (includes automatic optical de-fringe) |
+| `defringe <dir> --out <dir>` | Standalone GPU optical de-fringe and warm-rim fix on already-cleaned tiles (no VSR-Dataset-Creator needed) |
+| `status <dir>` | Show progress of a running or finished build, batch or collect |
+| `match <hr> <lr> --out <dir>` | Shot matching only |
+| `qc <sources> --out <dir>` | Check existing tile pairs |
+| `bench --root <exports>` | Print the benchmark tables; needs existing exports to compare against |
+| `guide` | Print the operating notes |
+
+`python -I celengine_cli.py <command> --help` lists every option.
+
+## For LLM agents
+
+The CLI is meant to be driven by an agent without supervision.
+
+- `guide` prints the operating notes in one page: rules, the library workflow, the job schema, every command. `guide --json` gives the same as JSON.
+- `--json-log` on `build`, `batch`, `collect` and `clean` turns stdout into JSON lines, one event per line.
+- `status <dir> --json` returns the current state; `--tail-events N` adds the last N events.
+- While a run is going, these files are rewritten about every 2.5 seconds and at each stage change:
+
+| File | Content |
+| :-- | :-- |
+| `<out-root>/batch_status.json` | Every job with its state (queued, running, complete, error) and totals |
+| `<out-root>/batch_events.jsonl` | Append-only batch events |
+| `<out>/status.json` | Current stage, done / total, rate, time left, running measurements, reject counts |
+| `<out>/pipeline.jsonl` | Append-only stage and progress events |
+| `<out>/manifest.json` | Final record of every pair and tile |
+
+After a failed job: read `status <out-root> --json`, fix the input, and run the same `batch ... --resume` again.
+
+## Output
+
+```text
+exports/show_ep01/
+  aligned_full/hr/        aligned Blu-ray frames
+  aligned_full/lr/        matching frames of the older release
+  tiles_cleaned/hr/       512 x 512 tiles
+  tiles_cleaned/lr/       256 x 256 tiles, same file names
+  manifest.json
+  status.json, pipeline.jsonl
+  contact_sheet_v7.jpg    with --contact-sheet
+```
+
+The tile folder is called `tiles_cleaned` whether or not `--clean` ran; `hr_cleaned` in `manifest.json` says which.
+
+`collect` writes `hr/`, `lr/` and `dataset_manifest.json`.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). The SEA-RAFT code in `celengine/_searaft_core` is under BSD-3-Clause,
+see [its licence file](celengine/_searaft_core/LICENSE).
+
+## Credits
+
+- [VSR-Dataset-Creator](https://github.com/bendelmusic/VSR-Dataset-Creator) by Bendel: optional HR cleaning models and loader (`--clean` / `clean`)
+- [SEA-RAFT](https://github.com/princeton-vl/SEA-RAFT): optical flow. `celengine/_searaft_core` contains its code under BSD-3-Clause (see `celengine/_searaft_core/LICENSE`).
+- [DINOv2](https://github.com/facebookresearch/dinov2): frame and tile descriptors
+- [ConvNeXt](https://github.com/facebookresearch/ConvNeXt) & [SparK](https://github.com/keyu-tian/SparK): local agreement backbone and ImageNet-1K pretrained weights
+- [FFmpeg](https://ffmpeg.org): decoding

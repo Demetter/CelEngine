@@ -1,0 +1,6 @@
+# Install torch with CUDA from https://pytorch.org first (tested: 2.11.0+cu128).
+torch
+numpy
+opencv-python
+safetensors
+triton-windows
