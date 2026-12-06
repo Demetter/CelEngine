@@ -91,7 +91,14 @@ from celengine.matcher import (
 from celengine.models import ConvNeXtSmallBackbone, DinoV2Reg, SeaRaftFlow, detect_unilateral_text_v5
 from celengine.qc import EX_DEFAULT, OUT_DEFAULT, run_qc_v5
 from celengine.telemetry import BatchTelemetry, JobTelemetry, format_status_table, inspect_status
-from celengine.tiler import dedup_tiles_gpu, place_smart_tiles
+from celengine.tiler import (
+    compute_tile_quality_metrics,
+    dedup_tiles_gpu,
+    filter_post_clean_tiles,
+    hybrid_dedup_indices_gpu,
+    place_smart_tiles,
+    verify_disjoint_split_gpu,
+)
 
 
 def _save_png(path: Path, rgb: np.ndarray):
@@ -124,12 +131,13 @@ def _make_contact_sheet(tile_records: list[dict], tiles_hr_dir: Path, tiles_lr_d
         el_u = np.clip(el / (np.percentile(el, 99.0) + 1e-4) * 255.0, 0, 255).astype(np.uint8)
         ov = np.stack([eh_u, eh_u, el_u], axis=-1)
 
-        # 3x pixel-nearest zoom of the highest-edge-energy 170x170 crop (split HR left / LR right / Overlay bottom!)
-        e_box = cv2.blur(eh + el, (128, 128))
-        e_box[:85, :] = 0; e_box[-85:, :] = 0; e_box[:, :85] = 0; e_box[:, -85:] = 0
+        # 3x pixel-nearest zoom of the highest-edge-energy crop (scales cleanly for 512 & 768+ tiles!)
+        zs = max(64, sz // 3)
+        pad_z = zs // 2
+        e_box = cv2.blur(eh + el, (min(128, zs), min(128, zs)))
+        e_box[:pad_z, :] = 0; e_box[-pad_z:, :] = 0; e_box[:, :pad_z] = 0; e_box[:, -pad_z:] = 0
         cy, cx = np.unravel_index(np.argmax(e_box), e_box.shape)
-        zs = 170
-        y0, x0 = max(0, min(sz - zs, cy - zs // 2)), max(0, min(sz - zs, cx - zs // 2))
+        y0, x0 = max(0, min(sz - zs, cy - pad_z)), max(0, min(sz - zs, cx - pad_z))
         z_ov = cv2.resize(ov[y0 : y0 + zs, x0 : x0 + zs], (sz, sz), interpolation=cv2.INTER_NEAREST)
 
         strip = np.hstack([hr, lr, ov, z_ov])
@@ -868,6 +876,59 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
                     f"in {clean_stats['elapsed_sec']:.1f}s ({clean_stats['tiles_per_sec']:.1f} tiles/s)"
                 )
 
+        post_filter_stats = {"dropped_empty": 0, "dropped_credit_shift": 0, "dropped_credit_cap": 0, "kept_credit_aligned": 0}
+        if not args.no_tiles and kept_tiles:
+            t_pf = time.perf_counter()
+            kept_tiles, post_filter_stats = filter_post_clean_tiles(
+                kept_tiles,
+                thr_dir,
+                tlr_dir,
+                min_clean_edge_dens=0.025,
+                max_credit_res_p95=0.65,
+                max_credit_tiles=2,
+                remove_files=True,
+            )
+            n_anc = sum(1 for tr in kept_tiles if tr.get("is_clean_anchor", False))
+            _log(
+                f"      [HYGIENE] Post-clean filter ({time.perf_counter()-t_pf:.2f}s): kept {len(kept_tiles)} tiles "
+                f"(empty -{post_filter_stats['dropped_empty']}, shifted_credit -{post_filter_stats['dropped_credit_shift']}, "
+                f"credit_cap -{post_filter_stats['dropped_credit_cap']}, aligned_credit={post_filter_stats['kept_credit_aligned']}, "
+                f"clean_anchors={n_anc})"
+            )
+            # Emit per-tile training metadata index (`dataset_index.jsonl`) for downstream SR trainers!
+            idx_lines = []
+            for tr in kept_tiles:
+                row = {
+                    "tile_file": tr["tile_file"],
+                    "hr_rel": f"tiles_cleaned/hr/{tr['tile_file']}",
+                    "lr_rel": f"tiles_cleaned/lr/{tr['tile_file']}",
+                    "show": re.sub(r"(_ep\d+|_p\d+|_part\d+|_a$|_b$|_r$).*$", "", name_tag, flags=re.IGNORECASE),
+                    "source": name_tag,
+                    "analog": is_analog,
+                    "lr_w": int(lr_crop[2]),
+                    "lr_h": int(lr_crop[3]),
+                    "tile_size": int(tr.get("tile_size", args.tile_size)),
+                    "temporal_T": int(tr.get("temporal_T", 0)),
+                    "tile_edge_ncc": tr.get("tile_edge_ncc", 0.0),
+                    "res_mean_px": tr.get("res_mean_px", 0.0),
+                    "res_p95_px": tr.get("res_p95_px", 0.0),
+                    "cn_err_mean": tr.get("cn_err_mean", 0.0),
+                    "cn_err_p98": tr.get("cn_err_p98", 0.0),
+                    "edge_dens_clean": tr.get("edge_dens_clean", 0.0),
+                    "flat_frac_clean": tr.get("flat_frac_clean", 0.0),
+                    "bicubic_l1": tr.get("bicubic_l1", 0.0),
+                    "bicubic_psnr": tr.get("bicubic_psnr", 0.0),
+                    "lr_blockiness_8x8": tr.get("lr_blockiness_8x8", 1.0),
+                    "luma_mean": tr.get("luma_mean", 0.0),
+                    "luma_std": tr.get("luma_std", 0.0),
+                    "q4_edge_density": tr.get("q4_edge_density", []),
+                    "is_credit_text": tr.get("is_credit_text", False),
+                    "is_clean_anchor": tr.get("is_clean_anchor", False),
+                    "quality_score": tr.get("quality_score", 0.0),
+                }
+                idx_lines.append(json.dumps(row))
+            (out / "dataset_index.jsonl").write_text("\n".join(idx_lines) + ("\n" if idx_lines else ""), encoding="utf-8")
+
         if args.contact_sheet and kept_tiles:
             _make_contact_sheet(kept_tiles, thr_dir, tlr_dir, out / "contact_sheet_v8.jpg", max_cells=16)
 
@@ -903,6 +964,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
             "tiles_before_dedup": len(all_tiles),
             "tiles_kept": len(kept_tiles),
             "tiles_dedup_dropped": n_dedup_dropped,
+            "post_clean_filter": post_filter_stats,
             "rejected": rejected_counts,
             "mean_edge_ncc": round(float(np.mean([s["edge_ncc"] for s in kept_seqs])), 4) if kept_seqs else 0.0,
             "mean_bend_p99_px": round(float(np.mean([s["bend_p99_px"] for s in kept_seqs])), 4) if kept_seqs else 0.0,
@@ -1155,9 +1217,9 @@ def _cmd_batch(args):
         if args.resume and (out_job / "manifest.json").exists():
             try:
                 old_m = json.loads((out_job / "manifest.json").read_text(encoding="utf-8"))
-                if old_m.get("status") == "complete" and old_m.get("version") == "celengine_v7" and (not args.clean or old_m.get("hr_cleaned", False)):
+                if old_m.get("status") == "complete" and old_m.get("version") in ("celengine_v7", "celengine_v8") and (not args.clean or old_m.get("hr_cleaned", False)):
                     if not getattr(args, "json_log", False):
-                        print(f"[RESUME] Skipping already-complete V7 build -> {out_job} ({old_m.get('tiles_kept', 0)} tiles, hr_cleaned={old_m.get('hr_cleaned', False)})", flush=True)
+                        print(f"[RESUME] Skipping already-complete build -> {out_job} ({old_m.get('tiles_kept', 0)} tiles, hr_cleaned={old_m.get('hr_cleaned', False)})", flush=True)
                     b_telem.mark_done(name, old_m, resumed=True)
                     rows.append({
                         "name": name, "status": "resumed", "shots": old_m["shots_matched"], "pairs": old_m["pairs_kept"],
@@ -1244,7 +1306,15 @@ def _cmd_collect(args):
     import re, shutil
     in_root = Path(args.input)
     out_dir = Path(args.out)
-    hr_out, lr_out = out_dir / "hr", out_dir / "lr"
+    val_split = max(0.0, min(0.45, float(getattr(args, "val_split", 0.0))))
+    if val_split > 0.0:
+        hr_out, lr_out = out_dir / "train" / "hr", out_dir / "train" / "lr"
+        val_hr_out, val_lr_out = out_dir / "val" / "hr", out_dir / "val" / "lr"
+        val_hr_out.mkdir(parents=True, exist_ok=True)
+        val_lr_out.mkdir(parents=True, exist_ok=True)
+    else:
+        hr_out, lr_out = out_dir / "hr", out_dir / "lr"
+        val_hr_out = val_lr_out = None
     hr_out.mkdir(parents=True, exist_ok=True)
     lr_out.mkdir(parents=True, exist_ok=True)
 
@@ -1265,6 +1335,7 @@ def _cmd_collect(args):
     total_in = total_kept = total_dup = 0
     per_show_stats = {}
     clean_queue: list[dict] = []
+    all_kept_records: list[dict] = []
 
     for sh, dirs in sorted(by_show.items()):
         # Gather all tiles + quality scores + full-frame coordinates across every episode of this show
@@ -1272,15 +1343,23 @@ def _cmd_collect(args):
         for d in dirs:
             qmap = {}
             tmeta = {}
+            trec_full = {}
             ep_cleaned = False
+            ep_analog = False
+            ep_lr_w, ep_lr_h = 720, 480
             mp = d / "manifest.json"
             if mp.exists():
                 m = json.loads(mp.read_text(encoding="utf-8"))
                 ep_cleaned = bool(m.get("hr_cleaned", False))
+                ep_analog = bool(m.get("config", {}).get("analog_mode", False))
+                lc = m.get("lr_crop") or m.get("lr_info") or {}
+                ep_lr_w = int(lc.get("width", 720))
+                ep_lr_h = int(lc.get("height", 480))
                 for tr in m.get("tiles", []):
                     tf = tr["tile_file"]
                     qmap[tf] = float(tr.get("tile_edge_ncc", 0.8)) - 0.15 * float(tr.get("res_p95_px", 0.5))
                     tmeta[tf] = (tr.get("source_frame"), tr.get("x"), tr.get("y"))
+                    trec_full[tf] = tr
             af_dir = d / "aligned_full"
             has_af = (af_dir / "hr").is_dir() and (af_dir / "lr").is_dir()
             for hp in sorted((d / "tiles_cleaned" / "hr").glob("*.png")):
@@ -1306,6 +1385,8 @@ def _cmd_collect(args):
                 recs.append({
                     "hr": hp, "lr": lp, "name": hp.name, "q": qmap.get(hp.name, 0.8),
                     "ep_cleaned": ep_cleaned, "ep_name": d.name, "show": sh,
+                    "analog": ep_analog, "lr_w": ep_lr_w, "lr_h": ep_lr_h,
+                    "tr_meta": trec_full.get(hp.name, {}),
                     "full_hr": f_hr, "full_lr": f_lr, "x": tx, "y": ty,
                 })
         if not recs:
@@ -1313,55 +1394,114 @@ def _cmd_collect(args):
         total_in += len(recs)
         recs.sort(key=lambda r: r["q"], reverse=True)
 
-        # Embed ALL tiles of this show in ONE batched GPU DINOv2 pass with 8-thread parallel PNG decoding!
-        def _load_c(r: dict) -> np.ndarray:
-            im = cv2.imread(str(r["hr"]), cv2.IMREAD_COLOR)
-            return np.zeros((168, 224, 3), dtype=np.uint8) if im is None else cv2.cvtColor(cv2.resize(im, (224, 168), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
-        with ThreadPoolExecutor(max_workers=min(8, len(recs))) as ex:
-            thumbs = list(ex.map(_load_c, recs))
-        embs = []
-        for s in range(0, len(thumbs), 128):
-            t = torch.from_numpy(np.stack(thumbs[s : s + 128])).to(dino.device, non_blocking=True).permute(0, 3, 1, 2).float().mul_(1.0 / 255.0)
-            embs.append(dino.encode_video_descriptors(t, target_hw=(168, 224)).half())
-        E = torch.cat(embs, dim=0)
-        sim = (E @ E.T).float().cpu().numpy()
-
-        kept_i = []
-        for i in range(len(recs)):
-            if all(sim[i, k] < args.dedup_sim for k in kept_i):
-                kept_i.append(i)
+        # Hybrid GPU DINOv2 + 64-bit DCT pHash cross-episode OP/ED/flashback deduplication!
+        kept_i, d_stats = hybrid_dedup_indices_gpu(
+            hr_paths=[r["hr"] for r in recs],
+            dino=dino,
+            sim_threshold=float(args.dedup_sim),
+            batch_size=128,
+        )
 
         n_dup = len(recs) - len(kept_i)
         total_kept += len(kept_i)
         total_dup += n_dup
-        per_show_stats[sh] = {"episodes": len(dirs), "tiles_in": len(recs), "tiles_kept": len(kept_i), "cross_ep_dups": n_dup}
-
-        # Count kept tiles per episode so episodes with >=8 tiles get per-episode optical de-fringe calibration,
-        # while tiny episodes fall back cleanly to show-level calibration!
-        ep_kept_counts: dict[str, int] = {}
+        per_show_stats[sh] = {
+            "episodes": len(dirs), "tiles_in": len(recs), "tiles_kept": len(kept_i),
+            "cross_ep_dups": n_dup, "dedup_breakdown": d_stats,
+        }
         for k in kept_i:
-            en = recs[k]["ep_name"]
-            ep_kept_counts[en] = ep_kept_counts.get(en, 0) + 1
+            all_kept_records.append(recs[k])
+        print(
+            f"  {sh:24s} ({len(dirs):2d} eps): kept {len(kept_i):5d}/{len(recs):5d} tiles "
+            f"(dropped {n_dup:4d}: dino={d_stats['dropped_dino']}, phash={d_stats['dropped_phash_same']}+{d_stats['dropped_phash_dihed']})",
+            flush=True,
+        )
 
-        for k in kept_i:
-            r = recs[k]
-            dst_h, dst_l = hr_out / r["name"], lr_out / r["name"]
-            if args.clean:
-                grp_key = r["ep_name"] if ep_kept_counts.get(r["ep_name"], 0) >= 8 else sh
-                clean_queue.append({
-                    "hr": r["hr"], "lr": r["lr"], "out_hr": dst_h, "out_lr": dst_l,
-                    "full_hr": r["full_hr"], "full_lr": r["full_lr"], "x": r["x"], "y": r["y"],
-                    "already_cleaned": r["ep_cleaned"],
-                    "group": grp_key,
-                })
+    # Strictly episode/show-disjoint train/val assignment + cross-split zero-leakage verification!
+    val_ep_set: set[str] = set()
+    val_leakage_dropped = 0
+    if val_split > 0.0 and all_kept_records:
+        ep_counts: dict[str, int] = {}
+        ep_show: dict[str, str] = {}
+        for r in all_kept_records:
+            en = r["ep_name"]
+            ep_counts[en] = ep_counts.get(en, 0) + 1
+            ep_show[en] = r["show"]
+        # Prefer holding out whole episodes from multi-episode shows, or whole shows if single-episode
+        by_sh_eps: dict[str, list[str]] = {}
+        for en, sh in ep_show.items():
+            by_sh_eps.setdefault(sh, []).append(en)
+        target_val = max(1, int(round(len(all_kept_records) * val_split)))
+        cur_val = 0
+        # First pass: hold out last episode of multi-episode shows until target reached
+        for sh in sorted(by_sh_eps.keys()):
+            eps = sorted(by_sh_eps[sh])
+            if len(eps) >= 2 and cur_val < target_val:
+                pick = eps[-1]
+                val_ep_set.add(pick)
+                cur_val += ep_counts[pick]
+        # Second pass: if still below target, hold out smallest remaining shows/episodes
+        if cur_val < target_val:
+            rem_eps = [en for en in sorted(ep_counts.keys(), key=lambda e: ep_counts[e]) if en not in val_ep_set]
+            for en in rem_eps:
+                if cur_val >= target_val or len(val_ep_set) >= len(ep_counts) - 1:
+                    break
+                val_ep_set.add(en)
+                cur_val += ep_counts[en]
+
+        tr_recs = [r for r in all_kept_records if r["ep_name"] not in val_ep_set]
+        va_recs = [r for r in all_kept_records if r["ep_name"] in val_ep_set]
+        if tr_recs and va_recs:
+            leaked_vi = verify_disjoint_split_gpu(
+                [r["hr"] for r in tr_recs],
+                [r["hr"] for r in va_recs],
+                dino=dino,
+            )
+            if leaked_vi:
+                leaked_set = set(leaked_vi)
+                val_leakage_dropped = len(leaked_set)
+                va_recs = [r for i, r in enumerate(va_recs) if i not in leaked_set]
+                all_kept_records = tr_recs + va_recs
+                total_kept = len(all_kept_records)
+            print(
+                f"  [VAL-SPLIT] Episode-disjoint split: train={len(tr_recs)} val={len(va_recs)} "
+                f"(val_episodes={sorted(val_ep_set)}, cross_split_leaks_removed={val_leakage_dropped})",
+                flush=True,
+            )
+        elif len(ep_counts) < 2:
+            print("  [VAL-SPLIT] Only 1 episode/source found; keeping all tiles in train/ (need >=2 for episode-disjoint val).", flush=True)
+
+    ep_kept_counts: dict[str, int] = {}
+    for r in all_kept_records:
+        en = r["ep_name"]
+        ep_kept_counts[en] = ep_kept_counts.get(en, 0) + 1
+
+    for r in all_kept_records:
+        is_val = r["ep_name"] in val_ep_set
+        r["split"] = "val" if is_val else "train"
+        dst_h = (val_hr_out if is_val and val_hr_out is not None else hr_out) / r["name"]
+        dst_l = (val_lr_out if is_val and val_lr_out is not None else lr_out) / r["name"]
+        r["dst_h"], r["dst_l"] = dst_h, dst_l
+        if args.clean:
+            grp_key = r["ep_name"] if ep_kept_counts.get(r["ep_name"], 0) >= 8 else r["show"]
+            clean_queue.append({
+                "hr": r["hr"], "lr": r["lr"], "out_hr": dst_h, "out_lr": dst_l,
+                "full_hr": r["full_hr"], "full_lr": r["full_lr"], "x": r["x"], "y": r["y"],
+                "already_cleaned": r["ep_cleaned"],
+                "group": grp_key,
+            })
+        else:
+            if args.hardlink:
+                for src_f, dst_f in ((r["hr"], dst_h), (r["lr"], dst_l)):
+                    if not dst_f.exists():
+                        try:
+                            dst_f.hardlink_to(src_f)
+                        except OSError:
+                            shutil.copy2(src_f, dst_f)
             else:
-                if args.hardlink:
-                    if not dst_h.exists(): dst_h.hardlink_to(r["hr"])
-                    if not dst_l.exists(): dst_l.hardlink_to(r["lr"])
-                else:
-                    shutil.copy2(r["hr"], dst_h)
-                    shutil.copy2(r["lr"], dst_l)
-        print(f"  {sh:24s} ({len(dirs):2d} eps): kept {len(kept_i):5d}/{len(recs):5d} tiles (dropped {n_dup:4d} cross-ep OP/ED dups)", flush=True)
+                for src_f, dst_f in ((r["hr"], dst_h), (r["lr"], dst_l)):
+                    if not (args.resume and dst_f.exists()):
+                        shutil.copy2(src_f, dst_f)
 
     clean_stats = None
     if args.clean and clean_queue:
@@ -1447,6 +1587,66 @@ def _cmd_collect(args):
             flush=True,
         )
 
+    # Build unified dataset_index.jsonl with LinMix <=4x capped show balancing + NTIRE area_weight + paired quality priors!
+    if all_kept_records:
+        show_counts: dict[str, int] = {}
+        for r in all_kept_records:
+            show_counts[r["show"]] = show_counts.get(r["show"], 0) + 1
+        mean_sh = float(np.mean(list(show_counts.values())))
+        raw_areas = [math.sqrt(max(1.0, float(r["lr_w"] * r["lr_h"]))) for r in all_kept_records]
+        mean_area = float(np.mean(raw_areas))
+
+        def _enrich_collect_row(item: tuple[dict, float]) -> dict:
+            r, raw_a = item
+            tm = dict(r.get("tr_meta") or {})
+            newly_cleaned = bool(args.clean and not r.get("ep_cleaned", False))
+            if newly_cleaned or "edge_dens_clean" not in tm or "quality_score" not in tm:
+                hp = r["dst_h"] if r["dst_h"].exists() else r["hr"]
+                lp = r["dst_l"] if r["dst_l"].exists() else r["lr"]
+                hb = cv2.imread(str(hp), cv2.IMREAD_COLOR)
+                lb = cv2.imread(str(lp), cv2.IMREAD_COLOR)
+                if hb is not None and lb is not None:
+                    tm.update(compute_tile_quality_metrics(cv2.cvtColor(hb, cv2.COLOR_BGR2RGB), cv2.cvtColor(lb, cv2.COLOR_BGR2RGB), tm))
+            area_w = raw_a / max(1e-6, mean_area)
+            # LinMix <=4-pass repetition cap: inverse show balance strictly clamped to [0.25, 4.0]!
+            sh_w = float(np.clip(mean_sh / max(1.0, float(show_counts[r["show"]])), 0.25, 4.0))
+            return {
+                "tile_file": r["name"],
+                "hr_rel": str(r["dst_h"].relative_to(out_dir)).replace("\\", "/"),
+                "lr_rel": str(r["dst_l"].relative_to(out_dir)).replace("\\", "/"),
+                "split": r["split"],
+                "show": r["show"],
+                "episode": r["ep_name"],
+                "analog": bool(r["analog"]),
+                "lr_w": int(r["lr_w"]),
+                "lr_h": int(r["lr_h"]),
+                "temporal_T": int(tm.get("temporal_T", 0)),
+                "tile_edge_ncc": float(tm.get("tile_edge_ncc", 0.0)),
+                "res_p95_px": float(tm.get("res_p95_px", 0.0)),
+                "cn_err_p98": float(tm.get("cn_err_p98", 0.0)),
+                "edge_dens_clean": float(tm.get("edge_dens_clean", 0.0)),
+                "flat_frac_clean": float(tm.get("flat_frac_clean", 0.0)),
+                "bicubic_l1": float(tm.get("bicubic_l1", 0.0)),
+                "bicubic_psnr": float(tm.get("bicubic_psnr", 0.0)),
+                "lr_blockiness_8x8": float(tm.get("lr_blockiness_8x8", 1.0)),
+                "q4_edge_density": tm.get("q4_edge_density", []),
+                "is_credit_text": bool(tm.get("is_credit_text", False)),
+                "is_clean_anchor": bool(tm.get("is_clean_anchor", False)),
+                "quality_score": float(tm.get("quality_score", 0.0)),
+                "area_weight": round(area_w, 4),
+                "show_balance_weight": round(sh_w, 4),
+                "_raw_w": area_w * sh_w,
+            }
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            idx_rows = list(ex.map(_enrich_collect_row, zip(all_kept_records, raw_areas)))
+        mean_rw = float(np.mean([x["_raw_w"] for x in idx_rows]))
+        out_lines = []
+        for row in idx_rows:
+            row["sample_weight"] = round(min(4.0, row.pop("_raw_w") / max(1e-6, mean_rw)), 4)
+            out_lines.append(json.dumps(row))
+        (out_dir / "dataset_index.jsonl").write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
     dt = time.perf_counter() - t0
     summary = {
         "version": "celengine_v8",
@@ -1454,6 +1654,9 @@ def _cmd_collect(args):
         "cleaner_stats": clean_stats,
         "elapsed_sec": round(dt, 2),
         "dedup_sim": args.dedup_sim,
+        "val_split": val_split,
+        "val_episodes": sorted(val_ep_set),
+        "val_leakage_dropped": val_leakage_dropped,
         "total_tiles_in": total_in,
         "total_tiles_kept": total_kept,
         "total_cross_ep_dups_dropped": total_dup,
@@ -1582,7 +1785,8 @@ python: {python_cmd}
 cli:    {cli_path}
 
 ## INVARIANTS
-- Output tiles: HR=512x512 RGB PNG, LR=256x256 RGB PNG (1:1 identical filenames).
+- Output tiles: HR=512x512 RGB PNG, LR=256x256 RGB PNG (1:1 identical filenames; also supports `--tile-size 768` -> 768x768 HR / 384x384 LR).
+- Every `build` and `collect` emits `dataset_index.jsonl` with per-tile alignment, clean edge density, LR blockiness, `is_clean_anchor`, `quality_score`, `area_weight`, and `sample_weight` (capped <=4.0x).
 - Always run Python with `-I`. Always pass `--resume` on unattended batches/collects.
 - Zero double-cleaning: `manifest.json["hr_cleaned"]=true` is auto-checked by `collect --clean`.
 - Feed RAW videos directly (MKV/MP4/AVI/TS/M2TS/MOV/WEBM) -- NEVER pre-crop/deinterlace/FPS-convert:
@@ -1602,9 +1806,9 @@ cli:    {cli_path}
   batch jobs.json --out-root <EXPORTS_DIR> --resume [--contact-sheet]
   # Omit --clean on multi-episode batch so cross-episode OP/ED duplicates are dropped BEFORE cleaning!
 
-# 3. Cross-episode OP/ED GPU DINOv2 dedup + Native GPU HR Clean ONLY unique surviving tiles:
-  collect --input <EXPORTS_DIR> --out <FINAL_DS> --clean --hardlink --resume
-  # Outputs: <FINAL_DS>/hr/ (512x512 cleaned), <FINAL_DS>/lr/ (256x256 untouched), dataset_manifest.json
+# 3. Cross-episode OP/ED hybrid DINOv2+pHash dedup + optional episode-disjoint --val-split + Native GPU HR Clean ONLY unique surviving tiles:
+  collect --input <EXPORTS_DIR> --out <FINAL_DS> --clean --hardlink --resume [--val-split 0.10]
+  # Outputs: <FINAL_DS>/hr/ & lr/ (or train/ + val/ with --val-split), dataset_manifest.json, dataset_index.jsonl
 
 ## SINGLE MOVIE / SINGLE EPISODE ONE-SHOT
   build "<HR_VIDEO>" "<LR_VIDEO>" --out <OUT_DIR> --name <slug> [--analog] --clean --contact-sheet --resume
@@ -1849,7 +2053,7 @@ def main():
     p_b.add_argument("--tile-size", type=int, default=512)
     p_b.add_argument("--tiles-per-frame", type=int, default=3)
     p_b.add_argument("--burst-radius", type=int, default=4, help="Blu-ray burst half-width for exact +-0 drawing lock (default 4)")
-    p_b.add_argument("--dedup-sim", type=float, default=0.986, help="GPU DINOv2 perceptual dedup cosine threshold")
+    p_b.add_argument("--dedup-sim", type=float, default=0.980, help="Hybrid GPU DINOv2 + 64-bit DCT pHash dedup cosine threshold (default 0.980)")
     p_b.add_argument("--max-shots", type=int, default=0)
     p_b.add_argument("--no-auto-crop", action="store_true")
     p_b.add_argument("--no-tiles", action="store_true")
@@ -1865,7 +2069,7 @@ def main():
     p_b.add_argument("--no-defringe", action="store_true", help="Disable automatic Stage 3.5 GPU V6.0 surgical optical de-fringe during --clean")
     p_b.add_argument("--defringe-strength", type=float, default=0.80, help="Optical de-fringe & de-halation strength (default 0.80)")
     p_b.add_argument("--no-compile", action="store_true", help="Disable Triton CUDA-Graph compilation for cleaner (faster startup for tiny test runs)")
-    p_b.add_argument("--contact-sheet", action="store_true", help="Save 1:1 + 3x Outline-Only visual inspection contact_sheet_v5.jpg")
+    p_b.add_argument("--contact-sheet", action="store_true", help="Save 1:1 + 3x Outline-Only visual inspection contact_sheet_v8.jpg")
     p_b.add_argument("--resume", action="store_true", help="Skip if output manifest.json is already complete")
     p_b.add_argument("--json-log", action="store_true", help="Stream structured JSONL progress events to stdout")
     p_b.add_argument("--device", default="cuda")
@@ -1878,7 +2082,7 @@ def main():
     p_ba.add_argument("--tile-size", type=int, default=512)
     p_ba.add_argument("--tiles-per-frame", type=int, default=3)
     p_ba.add_argument("--burst-radius", type=int, default=4)
-    p_ba.add_argument("--dedup-sim", type=float, default=0.986)
+    p_ba.add_argument("--dedup-sim", type=float, default=0.980)
     p_ba.add_argument("--max-shots", type=int, default=0)
     p_ba.add_argument("--no-dedup", action="store_true")
     p_ba.add_argument("--no-nvdec", action="store_true")
@@ -1901,7 +2105,8 @@ def main():
     p_co = sub.add_parser("collect", help="Assemble final dataset (hr/ + lr/) with cross-episode GPU DINOv2 OP/ED dedup & optional native GPU HR clean")
     p_co.add_argument("--input", required=True, help="Root folder of CelEngine V5 exported shows/episodes")
     p_co.add_argument("--out", required=True, help="Final training dataset directory (writes hr/, lr/, dataset_manifest.json)")
-    p_co.add_argument("--dedup-sim", type=float, default=0.984, help="Cross-episode DINOv2 cosine dedup threshold")
+    p_co.add_argument("--dedup-sim", type=float, default=0.980, help="Hybrid DINOv2 + DCT pHash cross-episode dedup threshold")
+    p_co.add_argument("--val-split", type=float, default=0.0, help="Optional episode/show-disjoint validation split fraction (e.g. 0.10) with zero-leakage check")
     p_co.add_argument("--clean", action="store_true", help="Clean surviving unique tiles with native GPU HR Cleaner (default: CelPurify-T V2 -> CelColor V2.6 -> OpticalDeFringe V6)")
     p_co.add_argument("--cleaner", choices=["celpurify", "legacy"], default="celpurify")
     p_co.add_argument("--temporal-frames", type=int, choices=[1, 3, 5, 7, 9], default=9)

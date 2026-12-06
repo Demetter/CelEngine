@@ -445,7 +445,7 @@ class CelEngineCleaner:
             # 100% hardware-agnostic pure PyTorch with zero card-specific hypertuning or Triton overhead!).
             self._cp_fn = self.celpurify
             self.compiled = False
-            self._cp_batch = 3  # Fixed single graph batch size matching tiles_per_frame=3 (eliminates multi-B cuDNN JIT!)
+            self._cp_batch = 3 if self.tile_size <= 512 else 1  # Safe VRAM scaling for 768x768+ progressive tiles!
             self._use_graphs = self.device.type == "cuda"
             mode_tag = "Compiled+CUDAGraph" if self.compiled else ("Eager CUDAGraph" if self._use_graphs else "CPU Eager")
             cm_tag = (

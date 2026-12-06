@@ -31,12 +31,14 @@
 
 CelEngine takes the two video files as they are. It finds each shot of the older release in the Blu-ray,
 picks the matching drawing, aligns the Blu-ray frame to it, and writes 512 px Blu-ray tiles with matching
-256 px tiles of the older release. When the older release's frame is a blend of two drawings, the frame
-before and the frame after it are tried instead. Text that is in one copy only, borders and repeated tiles
-are left out. With `--clean`, a self-contained pure-PyTorch cleaning pipeline runs inline using bundled
-portable weights: **CelPurify-T V2** (up to 9-frame tile-temporal denoising and decompression), **CelColor V2.6**
-(whole-frame pure-color matching with zero full-resolution pixel convolutions), and **DeFringe V6.0**
-(green-locked, anti-ringing lateral chromatic aberration and red halation removal).
+256 px tiles of the older release (or 768 px / 384 px with `--tile-size 768`). When the older release's
+frame is a blend of two drawings, the frame before and the frame after it are tried instead. Grain-immune
+tile scoring places crops on actual ink and detail rather than grainy skies, while unilateral text,
+borders, blank post-clean tiles, scroll-shifted credits and near-duplicate tiles (via hybrid DINOv2 +
+DCT pHash dedup) are left out. With `--clean`, a self-contained pure-PyTorch cleaning pipeline runs inline
+using bundled portable weights: **CelPurify-T V2** (up to 9-frame tile-temporal denoising and decompression),
+**CelColor V2.6** (whole-frame pure-color matching with zero full-resolution pixel convolutions), and
+**DeFringe V6.0** (green-locked, anti-ringing lateral chromatic aberration and red halation removal).
 
 ## Requirements
 
@@ -79,7 +81,7 @@ One film or episode:
 python -I celengine_cli.py build "bluray.mkv" "dvd.mkv" --out "exports\show_ep01" --name show_ep01 --contact-sheet --resume
 ```
 
-Add `--analog` for LaserDisc or VHS, and `--clean` to run the built-in cleaner (`CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> DeFringe V6.0`) inline. Useful cleaning flags: `--temporal-frames {1,3,5,7,9}` (default `9`), `--color-matcher {celcolor,bgcc,none}` (default `celcolor`), `--cleaner {celpurify,legacy}` (default `celpurify`), `--defringe-strength 0.80`, `--no-defringe`.
+Add `--analog` for LaserDisc or VHS, `--tile-size 768` for 768 px / 384 px pairs, and `--clean` to run the built-in cleaner (`CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> DeFringe V6.0`) inline. Useful cleaning flags: `--temporal-frames {1,3,5,7,9}` (default `9`), `--color-matcher {celcolor,bgcc,none}` (default `celcolor`), `--cleaner {celpurify,legacy}` (default `celpurify`), `--defringe-strength 0.80`, `--no-defringe`.
 
 A whole library:
 
@@ -92,8 +94,9 @@ python -I celengine_cli.py collect --input "exports" --out "final_train" --clean
 
 `queue` pairs the files of two folders by episode number and checks them with `ffprobe`.
 `batch` runs every job with the models loaded once; a job that fails does not stop the others.
-`collect` removes tiles repeated across episodes (openings, endings) and then cleans only what is left,
-so leave `--clean` off `batch`.
+`collect` removes tiles repeated across episodes (openings, endings, flashbacks) using hybrid DINOv2 +
+64-bit DCT pHash dedup, optionally creates an episode/show-disjoint validation split with cross-split
+leakage verification (`--val-split 0.10`), and cleans only what is left, so leave `--clean` off `batch`.
 
 `jobs.json`:
 
@@ -108,7 +111,7 @@ Optional keys per job: `scale`, `tile_size`, `tiles_per_frame`, `burst_radius`, 
 | `build <hr> <lr> --out <dir>` | Full run for one pair of files |
 | `queue --out <jobs.json>` | Make or extend a job list from folders, single pairs or existing exports |
 | `batch <jobs.json> --out-root <dir>` | Run a job list |
-| `collect --input <dir> --out <dir>` | Merge exports into `hr/` and `lr/`, drop cross-episode repeats |
+| `collect --input <dir> --out <dir>` | Merge exports into `hr/` and `lr/` (or `train/` and `val/` with `--val-split`), drop cross-episode repeats |
 | `clean <dir> --out <dir>` | Clean Blu-ray tiles of an existing export (`CelPurify-T V2 -> CelColor V2.6 -> DeFringe V6.0`) |
 | `defringe <dir> --out <dir>` | Standalone GPU V6.0 green-locked optical de-fringe and red de-halation on already-cleaned tiles |
 | `status <dir>` | Show progress of a running or finished build, batch or collect |
@@ -144,8 +147,9 @@ After a failed job: read `status <out-root> --json`, fix the input, and run the 
 exports/show_ep01/
   aligned_full/hr/        aligned Blu-ray frames
   aligned_full/lr/        matching frames of the older release
-  tiles_cleaned/hr/       512 x 512 tiles
-  tiles_cleaned/lr/       256 x 256 tiles, same file names
+  tiles_cleaned/hr/       512 x 512 tiles (or 768 x 768 with --tile-size 768)
+  tiles_cleaned/lr/       256 x 256 tiles (or 384 x 384), same file names
+  dataset_index.jsonl     per-tile alignment, edge density, blockiness, anchor & quality metadata
   manifest.json
   status.json, pipeline.jsonl
   contact_sheet_v8.jpg    with --contact-sheet
@@ -153,7 +157,9 @@ exports/show_ep01/
 
 The tile folder is called `tiles_cleaned` whether or not `--clean` ran; `hr_cleaned` in `manifest.json` says which.
 
-`collect` writes `hr/`, `lr/` and `dataset_manifest.json`.
+`collect` writes `hr/` and `lr/` (or `train/{hr,lr}` and `val/{hr,lr}` when `--val-split` is set),
+`dataset_manifest.json`, and a unified `dataset_index.jsonl` with capped `sample_weight` (`<= 4.0`) and
+`is_clean_anchor` flags for downstream trainers.
 
 ## License
 
