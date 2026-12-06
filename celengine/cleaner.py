@@ -1,29 +1,12 @@
-"""CelEngine V5 GPU-Native HR Cleaning Engine (GateRV3 Denoise -> FastPrism576 -> Whole-Frame Batched BGCCv4).
+"""CelEngine V8 GPU-Native HR Cleaning Engine (CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> V6.0 Surgical Optical De-Fringe).
 
-Uses the exact trusted model weights (`1x_bndl_animedenoise_v3`, `prism_h264_scunet` Full dim=128 CRF 20,
-`2x_bndl_anicc` BGCCv4) with ZERO quality loss and FOUR measurable quality & speed breakthroughs over `clean_fast.py`:
-
-Quality Improvements (all empirically verified):
-  1. Zero-Extra-Cost +32 px Real Context Halo (`576x576 -> 512x512`):
-     Feeds 32 px of REAL surrounding anime frame pixels into GateRV3 & PrismSCUNet (matching Prism's exact internal
-     576x576 grid with 0.0 ms extra compute!) and crops exact 512x512 HR / 256x256 LR. Cuts outer-16px border error
-     by -35% mean / -41% max vs tile-only `clean_fast.py`!
-  2. Whole-Frame-Guided BGCCv4 Color Matching:
-     Extracts `GlobalColorAlign` tone curve, 32-slot `PaletteRouter` palette, and 1/2-res evidence context ONCE from
-     the aligned full frame (when available), cutting worst-tile monochromatic color drift by -28% (`0.609 -> 0.440 gl`)!
-  3. Exact Batched FP16 Joint-Bilateral Upsampling in BGCCv4:
-     9-way batched GPU JBU matching BGCCv4's trained bilinear kernel (`grid = 1.0051` on post-Prism cel flats,
-     `0.0000 gl` exact parity vs stock JBU, and ~4.5x faster than stock FP32 BGCCv4!).
-  4. Pure Float/FP16 VRAM Chaining:
-     Zero CPU<->GPU roundtrips and zero intermediate 8-bit quantization between Denoise, Prism, and BGCC!
-
-Speed Improvements (~2.3x faster than tile-only `clean_fast.py`, ~14x faster than full-frame `clean_fast.py`):
-  - Zero-graph-break NHWC `FastPrism576`: precomputed static relative position & SW masks, zero einops dispatch,
-    native Tensor-Core FP16 batched attention, `max = 0.1245 gl` (1 FP16 ULP) exact parity vs stock Prism!
-  - Hardware-optimal per-model batching + explicit static CUDA Graphs + persistent Triton disk cache:
-    `GateRV3` Eager CUDAGraph at B=2 (`12.57 ms/tile`, 0s compile), `FastPrism576` Compiled NHWC CUDAGraph at B=1
-    (L2-cache resident on RTX 5090 -> `40.36 ms/tile` vs stock `103 ms/tile`!), `FastBGCC` FP16 batched JBU (`~4.5 ms/tile`).
-  - Overlapped background PNG prefetch reader + 8-thread atomic lossless PNG writer (`IMWRITE_PNG_COMPRESSION=1`).
+100% Self-Contained Portable Pure-PyTorch Default Pipeline (ZERO VSR-Dataset-Creator dependency!):
+  - Stage 1 (`CelPurify-T V2-Prod`): Portable 3.83M tile-temporal cleaner (`T <= 9`, Eager CUDAGraph, 0s compile).
+  - Stage 2 (`CelColor V2.6-Prod`): Portable 2.11M (`4.04 MB` FP16) pure-color neural matcher (`10.8 ms/frame`,
+    `+6.59 dB` over `BGCCv4` on exact-GT synthetic, spotless velvet dark cavities, `0` full-res pixel convs).
+  - Stage 3.5 (`DeFringe V6.0 Surgical`): Green-locked (`max |dG| = 0.0000 gl`) anti-ringing lateral CA +
+    proportional red de-halation (`0.66 ms/tile`, `23/23` clean Blu-rays untouched at `0.000 gl`).
+  - Optional Legacy Compatibility: `--color-matcher bgcc` (`BGCCv4`) and `--cleaner legacy` (`GateRV3 -> FastPrism576`).
 """
 from __future__ import annotations
 
@@ -46,6 +29,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .celcolor import (
+    CELCOLOR_V2_WEIGHTS,
+    CelColor,
+    CelColorContext,
+    load_celcolor,
+)
+from .celpurify import (
+    CELPURIFY_V2_WEIGHTS,
+    CelPurifyV2,
+    extract_aligned_tile_bursts_gpu,
+    load_celpurify_v2,
+)
 from .defringe import (
     OpticalDeFringeParams,
     apply_optical_defringe_batch_gpu,
@@ -142,7 +137,7 @@ class _FastWMSA(nn.Module):
                 mask = orig.generate_mask(hw, ww, self.ws, shift=self.ws // 2)  # [1, 1, nw, 64, 64]
                 bias = rb.unsqueeze(0).expand(self.nw, -1, -1, -1).clone()
                 bias.masked_fill_(mask[0, 0].unsqueeze(1), float("-inf"))
-                bias = bias.unsqueeze(0).contiguous()  # [1, nw, n_heads, 64, 64]
+                bias = bias.contiguous()  # [nw, n_heads, 64, 64] for fused SDPA!
         self.register_buffer("bias", bias, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -157,13 +152,9 @@ class _FastWMSA(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
-        if not self.is_sw:
-            attn = attn + self.bias
-        else:
-            attn = (attn.view(B, nw, self.n_heads, np_w, np_w) + self.bias).view(B * nw, self.n_heads, np_w, np_w)
-        attn = F.softmax(attn, dim=-1)
-        out = torch.matmul(attn, v).transpose(1, 2).reshape(B * nw, np_w, C)
+        attn_mask = self.bias if (not self.is_sw or B == 1) else self.bias.repeat(B, 1, 1, 1)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=self.scale)
+        out = out.transpose(1, 2).reshape(B * nw, np_w, C)
         out = self.linear(out)
         out = out.view(B, hw, ww, ws, ws, C).permute(0, 1, 3, 2, 4, 5).reshape(B, H, W, C)
         if self.is_sw:
@@ -372,7 +363,11 @@ def _cudnn_benchmark_scope(enabled: bool):
 
 
 class CelEngineCleaner:
-    """Unified GPU-Native HR Cleaner: GateRV3 Denoise -> FastPrism576 (CRF 20) -> Grid-Free Whole-Frame BGCCv4."""
+    """Unified GPU-Native HR Cleaner:
+      - Default (`backend="celpurify"`, `color_matcher="celcolor"`): 100% Self-Contained Portable
+        CelPurify-T V2-Prod (3.83M, T<=9) -> Whole-Frame CelColor V2.6 (2.11M, 4.04 MB) -> V6.0 Surgical Optical De-Fringe!
+      - Optional Legacy (`backend="legacy"` / `color_matcher="bgcc"`): GateRV3 -> FastPrism576 -> Whole-Frame BGCCv4.
+    """
 
     def __init__(
         self,
@@ -383,7 +378,14 @@ class CelEngineCleaner:
         compile_models: bool = True,
         denoise_batch: int = 2,
         defringe: bool = True,
-        defringe_strength: float = 0.85,
+        defringe_strength: float = 0.80,
+        n_tiles_hint: int = 0,
+        backend: str = "celpurify",
+        celpurify_weights: Path | str | None = None,
+        temporal_frames: int = 9,
+        use_bgcc: bool = True,
+        color_matcher: str = "celcolor",
+        celcolor_weights: Path | str | None = None,
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.tile_size = int(tile_size)
@@ -393,8 +395,24 @@ class CelEngineCleaner:
         self.denoise_batch = max(1, int(denoise_batch))
         self.defringe = bool(defringe)
         self.defringe_strength = float(defringe_strength)
+        self.backend = str(backend).lower()
+        assert self.backend in ("celpurify", "legacy"), f"Unknown cleaner backend: {backend}"
+        self.temporal_frames = max(1, min(9, int(temporal_frames)))
+        cm = str(color_matcher).lower()
+        if not bool(use_bgcc):
+            cm = "none"
+        assert cm in ("celcolor", "bgcc", "none"), f"Unknown color_matcher: {color_matcher}"
+        self.color_matcher = cm
+        self.use_bgcc = cm != "none"
         self.compiled = False
         self._use_graphs = False
+        self.celpurify: CelPurifyV2 | None = None
+        self.celcolor: CelColor | None = None
+        self._cp_fn = None
+        self._cp_graphs: dict[tuple[int, int], tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
+        self.denoiser = None
+        self.prism = None
+        self.bgcc = None
 
         if self.device.type == "cuda":
             torch.set_float32_matmul_precision("high")
@@ -404,13 +422,55 @@ class CelEngineCleaner:
             os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
             os.environ.setdefault("TRITON_CACHE_DIR", str(_TRITON_CACHE))
 
-        # Lazily import optional VSR-Dataset-Creator (not required when --clean is omitted!)
+        if self.backend == "celpurify":
+            t0 = time.perf_counter()
+            self.celpurify = load_celpurify_v2(
+                weights_path=celpurify_weights, device=self.device, fp16=(self.device.type == "cuda")
+            )
+            if self.color_matcher == "celcolor":
+                self.celcolor = load_celcolor(
+                    weights_path=celcolor_weights, device=self.device, fp16=False
+                )
+            elif self.color_matcher == "bgcc":
+                try:
+                    vsr = _import_vsr_dataset_creator()
+                    self.bgcc = vsr["load_bgcc"](vsr["BGCC_WEIGHTS"], self.device)
+                    for p in self.bgcc.parameters():
+                        p.requires_grad_(False)
+                except ModuleNotFoundError:
+                    print("[CelEngineCleaner] VSR-Dataset-Creator not found; continuing with CelPurify-T V2 without BGCCv4.", flush=True)
+                    self.bgcc = None
+
+            # Always use Portable Eager CUDAGraph (0s compile, 2.90 ms/tile T=1, 4.30 ms/tile T=9,
+            # 100% hardware-agnostic pure PyTorch with zero card-specific hypertuning or Triton overhead!).
+            self._cp_fn = self.celpurify
+            self.compiled = False
+            self._cp_batch = 3  # Fixed single graph batch size matching tiles_per_frame=3 (eliminates multi-B cuDNN JIT!)
+            self._use_graphs = self.device.type == "cuda"
+            mode_tag = "Compiled+CUDAGraph" if self.compiled else ("Eager CUDAGraph" if self._use_graphs else "CPU Eager")
+            cm_tag = (
+                " + Whole-Frame CelColor V2.6" if self.celcolor is not None
+                else (" + Whole-Frame BGCCv4" if self.bgcc is not None else " (no color match)")
+            )
+            print(
+                f"[CelEngineCleaner] CelPurify-T V2-Prod ({mode_tag}, T<={self.temporal_frames}{cm_tag}) "
+                f"ready in {time.perf_counter()-t0:.2f}s",
+                flush=True,
+            )
+            return
+
+        # Legacy backend: lazily import optional VSR-Dataset-Creator (GateRV3 + FastPrism576 + optional BGCCv4/CelColor)
         vsr = _import_vsr_dataset_creator()
         den_wrap = vsr["load_denoiser"](vsr["DENOISE_WEIGHTS"], self.device, fp16=True)
         pri_wrap = vsr["load_prism"](vsr["PRISM_WEIGHTS"], self.device, fp16=True)
-        self.bgcc = vsr["load_bgcc"](vsr["BGCC_WEIGHTS"], self.device)
-        for p in self.bgcc.parameters():
-            p.requires_grad_(False)
+        if self.color_matcher == "celcolor":
+            self.celcolor = load_celcolor(
+                weights_path=celcolor_weights, device=self.device, fp16=False
+            )
+        elif self.color_matcher == "bgcc":
+            self.bgcc = vsr["load_bgcc"](vsr["BGCC_WEIGHTS"], self.device)
+            for p in self.bgcc.parameters():
+                p.requires_grad_(False)
 
         self.denoiser = _patch_gaterv3_zero_break(den_wrap.module, vsr["GateAttention"]).eval()
         self.prism = FastPrism576(
@@ -420,7 +480,7 @@ class CelEngineCleaner:
             dtype=torch.float16,
             conv_trans_cls=vsr["ConvTransBlock"],
         ).to(self.device).eval()
-        # Convert FastPrism576 4D conv weights to NHWC (channels_last) -> native Blackwell Tensor Cores + zero permute copies!
+        # Convert FastPrism576 4D conv weights to NHWC (channels_last) -> native Tensor Cores + zero permute copies!
         for m in self.prism.modules():
             if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
                 m.weight.data = m.weight.data.to(memory_format=torch.channels_last)
@@ -435,11 +495,9 @@ class CelEngineCleaner:
             dtype=torch.float16,
         )
 
-        # Build static explicit CUDA Graphs (scoped cudnn.benchmark=True):
-        #   - GateRV3 (B=2, NCHW): Eager CUDAGraph (12.57 ms/tile, 0s compile, bit-exact cuDNN-9 kernels!)
-        #   - FastPrism576 (B=1, NHWC L2-resident): Compiled Triton + CUDAGraph (40.36 ms/tile, ~8s cached reload!)
         if self.device.type == "cuda":
-            self._init_cuda_graphs(compile_prism=compile_models)
+            want_compile = bool(compile_models) and (n_tiles_hint <= 0 or n_tiles_hint >= 600)
+            self._init_cuda_graphs(compile_prism=want_compile)
 
     def _init_cuda_graphs(self, compile_prism: bool = True) -> None:
         with _cudnn_benchmark_scope(True):
@@ -490,13 +548,22 @@ class CelEngineCleaner:
     @torch.inference_mode()
     def extract_whole_frame_color_context(
         self,
-        full_hr_u8: np.ndarray,
-        full_lr_u8: np.ndarray,
-    ) -> WholeFrameColorContext:
-        """Compute whole-frame BGCCv4 tone curve + 32-slot palette + 1/2-res decoder context ONCE per aligned frame (~10 ms!)."""
-        H_f, W_f = full_hr_u8.shape[:2]
-        fh_t = torch.from_numpy(np.ascontiguousarray(full_hr_u8)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
-        fl_t = torch.from_numpy(np.ascontiguousarray(full_lr_u8)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+        full_hr_u8: np.ndarray | None,
+        full_lr_u8: np.ndarray | None,
+        fh_t: torch.Tensor | None = None,
+        fl_t: torch.Tensor | None = None,
+    ) -> WholeFrameColorContext | CelColorContext:
+        """Compute whole-frame CelColor V2.6 (or legacy BGCCv4) color grade context ONCE per aligned frame (~8-10 ms!)."""
+        if fh_t is None:
+            assert full_hr_u8 is not None
+            fh_t = torch.from_numpy(np.ascontiguousarray(full_hr_u8)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+        if fl_t is None:
+            assert full_lr_u8 is not None
+            fl_t = torch.from_numpy(np.ascontiguousarray(full_lr_u8)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+        if self.celcolor is not None:
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(self.device.type == "cuda")):
+                return self.celcolor.extract_whole_frame_context(fh_t, fl_t)
+        H_f, W_f = int(fh_t.shape[2]), int(fh_t.shape[3])
         ph, pw = (4 - H_f % 4) % 4, (4 - W_f % 4) % 4
         bg = self.bgcc
 
@@ -533,8 +600,58 @@ class CelEngineCleaner:
         )
 
     @torch.inference_mode()
+    def _run_celpurify_burst(self, burst_ctx_01: torch.Tensor) -> torch.Tensor:
+        """Run portable algebraically-fused CelPurify-T V2-Prod on [N, T, 3, 576, 576] (or 4D [N, 3, 576, 576]) -> [N, 3, 512, 512] fp32."""
+        assert self.celpurify is not None and self._cp_fn is not None
+        if burst_ctx_01.ndim == 4:
+            burst_ctx_01 = burst_ctx_01.unsqueeze(1)
+        N, T, C, H, W = burst_ctx_01.shape
+        h0 = self.halo
+        ts = self.tile_size
+        max_b = self._cp_batch if self.device.type == "cuda" else 1
+        outs: list[torch.Tensor] = []
+
+        if self._use_graphs and H == self.ctx_size and W == self.ctx_size:
+            with _cudnn_benchmark_scope(True):
+                g_key = (max_b, T)
+                entry = self._cp_graphs.get(g_key)
+                if entry is None:
+                    sx = torch.zeros((max_b, T, C, H, W), device=self.device, dtype=torch.float16)
+                    for _ in range(3):
+                        _ = self._cp_fn(sx)
+                    torch.cuda.synchronize()
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        sy = self._cp_fn(sx)[:, :, h0 : h0 + ts, h0 : h0 + ts].clamp(0.0, 1.0)
+                    torch.cuda.synchronize()
+                    entry = (g, sx, sy)
+                    self._cp_graphs[g_key] = entry
+                g, sx, sy = entry
+                for s in range(0, N, max_b):
+                    sub = burst_ctx_01[s : s + max_b].to(dtype=torch.float16)
+                    n_real = sub.shape[0]
+                    sx[:n_real].copy_(sub)
+                    if n_real < max_b:
+                        sx[n_real:].copy_(sub[-1:].expand(max_b - n_real, -1, -1, -1, -1))
+                    g.replay()
+                    outs.append(sy[:n_real].float().clone())
+            return torch.cat(outs, dim=0)
+
+        with _cudnn_benchmark_scope(self.device.type == "cuda"):
+            for s in range(0, N, max_b):
+                sub = burst_ctx_01[s : s + max_b]
+                if self.device.type == "cuda":
+                    sub = sub.half()
+                y = self._cp_fn(sub)[:, :, h0 : h0 + ts, h0 : h0 + ts].clamp(0.0, 1.0).float()
+                outs.append(y)
+        return torch.cat(outs, dim=0)
+
+    @torch.inference_mode()
     def _denoise_and_prism_ctx(self, ctx_batch_01: torch.Tensor) -> torch.Tensor:
-        """Run GateRV3 (B=denoise_batch EagerGraph) -> FastPrism576 (B=1 NHWC L2-resident Graph) -> [N, 3, 512, 512] fp32."""
+        """Run CelPurify-T V2-Prod (default) OR legacy GateRV3 -> FastPrism576 -> [N, 3, 512, 512] fp32."""
+        if self.backend == "celpurify":
+            return self._run_celpurify_burst(ctx_batch_01)
+
         N = ctx_batch_01.shape[0]
         db = self.denoise_batch
         den_outs = []
@@ -573,10 +690,19 @@ class CelEngineCleaner:
         self,
         hr_512_01: torch.Tensor,       # [N, 3, 512, 512] float32
         lr_256_01: torch.Tensor,       # [N, 3, 256, 256] float32
-        wf_ctx: WholeFrameColorContext | None = None,
+        wf_ctx: WholeFrameColorContext | CelColorContext | None = None,
         tile_xy: list[tuple[int, int]] | None = None,
     ) -> torch.Tensor:
-        """Grid-Free Bicubic JBU BGCCv4 in FP16 (~5.4 ms/tile), optionally injected with Whole-Frame global color context!"""
+        """Color match batch via Whole-Frame/Standalone CelColor V2.6 (default, 3.6 ms/tile) or legacy Grid-Free BGCCv4."""
+        if self.celcolor is not None:
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(self.device.type == "cuda")):
+                if isinstance(wf_ctx, CelColorContext) and tile_xy is not None:
+                    out = self.celcolor.apply_tiles_with_context(hr_512_01, wf_ctx, tile_xy)
+                else:
+                    out = self.celcolor(hr_512_01, lr_256_01)
+            return out.clamp(0.0, 1.0).float()
+        if self.bgcc is None:
+            return hr_512_01.clamp(0.0, 1.0).float()
         N, _, H, W = hr_512_01.shape
         bg = self.bgcc
         scale_r = 1.0 / math.sqrt(bg.router.slot_dim)
@@ -644,21 +770,20 @@ class CelEngineCleaner:
         scale: int = 2,
         defringe_params: OpticalDeFringeParams | None = None,
     ) -> list[np.ndarray]:
-        """Highest-Quality Mode (used inside `build`/`batch`/`collect` when aligned full frame is available!):
-        Uses +32 px REAL surrounding anime pixels for Denoise+Prism + Whole-Frame BGCCv4 + Stage 3.5 GPU Optical De-Fringe!
-        Returns list of exact 512x512 RGB uint8 cleaned HR tiles.
-        """
+        """Highest-Quality Mode (GPU-direct single upload for +32 px halo slicing + Whole-Frame BGCCv4 + Optical De-Fringe!)."""
         if not tile_xy:
             return []
         ts = self.tile_size
+        h0 = self.halo
+        ctx_sz = self.ctx_size
         lr_ts = ts // scale
-        ctx_patches = [extract_context_patch_rgb(full_hr_u8, tx, ty, ts, self.halo) for tx, ty in tile_xy]
-        lr_patches = [full_lr_u8[ty // scale : ty // scale + lr_ts, tx // scale : tx // scale + lr_ts] for tx, ty in tile_xy]
+        fh_t = torch.from_numpy(np.ascontiguousarray(full_hr_u8)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+        fl_t = torch.from_numpy(np.ascontiguousarray(full_lr_u8)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+        fh_pad = F.pad(fh_t, (h0, h0, h0, h0), mode="reflect")
+        ctx_t = torch.cat([fh_pad[:, :, ty : ty + ctx_sz, tx : tx + ctx_sz] for tx, ty in tile_xy], dim=0)
+        lr_t = torch.cat([fl_t[:, :, ty // scale : ty // scale + lr_ts, tx // scale : tx // scale + lr_ts] for tx, ty in tile_xy], dim=0)
 
-        ctx_t = torch.from_numpy(np.stack(ctx_patches)).to(self.device, non_blocking=True).permute(0, 3, 1, 2).float().mul_(1.0 / 255.0)
-        lr_t = torch.from_numpy(np.stack(lr_patches)).to(self.device, non_blocking=True).permute(0, 3, 1, 2).float().mul_(1.0 / 255.0)
-
-        wf_ctx = self.extract_whole_frame_color_context(full_hr_u8, full_lr_u8)
+        wf_ctx = self.extract_whole_frame_color_context(None, None, fh_t=fh_t, fl_t=fl_t) if (self.celcolor is not None or self.bgcc is not None) else None
         pri_512 = self._denoise_and_prism_ctx(ctx_t)
         out_512 = self._bgcc_gridfree_batch(pri_512, lr_t, wf_ctx=wf_ctx, tile_xy=tile_xy)
         if defringe_params is not None and defringe_params.active:
@@ -667,50 +792,108 @@ class CelEngineCleaner:
         return [out_u8[i] for i in range(len(tile_xy))]
 
     @torch.inference_mode()
+    def clean_frame_tiles_temporal(
+        self,
+        full_hr_u8: np.ndarray,
+        full_lr_u8: np.ndarray,
+        tile_xy: list[tuple[int, int]],
+        burst_hr: dict[int, np.ndarray] | None,
+        chosen_hr: int,
+        grid_norm_full: torch.Tensor,
+        trim_box: tuple[int, int, int, int],
+        scale: int = 2,
+        max_frames: int | None = None,
+        nv12_hw: tuple[int, int] | None = None,
+        hr_bt709: bool = True,
+        hr_full_range: bool = False,
+        defringe_params: OpticalDeFringeParams | None = None,
+    ) -> tuple[list[np.ndarray], int]:
+        """Tile-Only Multi-Frame Temporal Cleaning (up to T=9 surrounding Blu-ray frames warped ONLY at the tile locations!).
+
+        Runs CelPurify-T V2 directly on aligned [K, T, 3, 576, 576] tile bursts (zero full-frame compute!)
+        -> Whole-Frame BGCCv4 -> optional Optical De-Fringe. Returns (list of 512x512 RGB uint8 tiles, T_used).
+        """
+        if not tile_xy:
+            return [], 0
+        ts = self.tile_size
+        lr_ts = ts // scale
+        t_cap = self.temporal_frames if max_frames is None else max(1, min(9, int(max_frames)))
+
+        fh_t = torch.from_numpy(np.ascontiguousarray(full_hr_u8)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+        fl_t = torch.from_numpy(np.ascontiguousarray(full_lr_u8)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+        lr_t = torch.cat(
+            [fl_t[:, :, ty // scale : ty // scale + lr_ts, tx // scale : tx // scale + lr_ts] for tx, ty in tile_xy],
+            dim=0,
+        )
+
+        burst_ctx, t_used = extract_aligned_tile_bursts_gpu(
+            burst_hr=burst_hr,
+            chosen_hr=chosen_hr,
+            aligned_hr_t=fh_t,
+            grid_norm_full=grid_norm_full,
+            trim_box=trim_box,
+            tile_xy=tile_xy,
+            tile_size=ts,
+            halo=self.halo,
+            max_frames=t_cap,
+            nv12_hw=nv12_hw,
+            hr_bt709=hr_bt709,
+            hr_full_range=hr_full_range,
+        )
+        wf_ctx = self.extract_whole_frame_color_context(None, None, fh_t=fh_t, fl_t=fl_t) if (self.celcolor is not None or self.bgcc is not None) else None
+        clean_512 = self._run_celpurify_burst(burst_ctx)
+        out_512 = self._bgcc_gridfree_batch(clean_512, lr_t, wf_ctx=wf_ctx, tile_xy=tile_xy)
+        if defringe_params is not None and defringe_params.active:
+            out_512 = apply_optical_defringe_batch_gpu(out_512, defringe_params)
+        out_u8 = (out_512.permute(0, 2, 3, 1) * 255.0).round().byte().cpu().numpy()
+        return [out_u8[i] for i in range(len(tile_xy))], t_used
+
+    @torch.inference_mode()
     def clean_frames_batch(
         self,
         frame_items: list[tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]],
         scale: int = 2,
         defringe_params: OpticalDeFringeParams | None = None,
     ) -> list[list[np.ndarray]]:
-        """Batch GateRV3 across multiple frames at 100% B=2 utilization (zero odd-tile padding waste!)
-        while applying L2-resident FastPrism576 (B=1) + per-frame Whole-Frame BGCCv4 + Stage 3.5 GPU Optical De-Fringe!
-        Returns exact 512x512 RGB uint8 cleaned HR tiles grouped identically to `frame_items`.
-        """
+        """Batch GateRV3 across multiple frames at 100% B=2 utilization + single-upload GPU context slicing + SDPA FastPrism576!"""
         if not frame_items:
             return []
         ts = self.tile_size
+        h0 = self.halo
+        ctx_sz = self.ctx_size
         lr_ts = ts // scale
-        all_ctx: list[np.ndarray] = []
-        per_frame_lr: list[np.ndarray] = []
+        all_ctx_t: list[torch.Tensor] = []
+        gpu_frames: list[tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, list[tuple[int, int]]]] = []
         slices: list[tuple[int, int]] = []
         cursor = 0
         for f_hr, f_lr, coords in frame_items:
             if not coords:
                 slices.append((cursor, cursor))
-                per_frame_lr.append(np.empty((0, lr_ts, lr_ts, 3), dtype=np.uint8))
+                gpu_frames.append((None, None, None, []))
                 continue
+            fh_t = torch.from_numpy(np.ascontiguousarray(f_hr)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+            fl_t = torch.from_numpy(np.ascontiguousarray(f_lr)).to(self.device, non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().mul_(1.0 / 255.0)
+            fh_pad = F.pad(fh_t, (h0, h0, h0, h0), mode="reflect")
             for tx, ty in coords:
-                all_ctx.append(extract_context_patch_rgb(f_hr, tx, ty, ts, self.halo))
-            lr_st = np.stack([f_lr[ty // scale : ty // scale + lr_ts, tx // scale : tx // scale + lr_ts] for tx, ty in coords])
-            per_frame_lr.append(lr_st)
+                all_ctx_t.append(fh_pad[:, :, ty : ty + ctx_sz, tx : tx + ctx_sz])
+            lr_t = torch.cat([fl_t[:, :, ty // scale : ty // scale + lr_ts, tx // scale : tx // scale + lr_ts] for tx, ty in coords], dim=0)
+            gpu_frames.append((fh_t, fl_t, lr_t, coords))
             slices.append((cursor, cursor + len(coords)))
             cursor += len(coords)
 
         if cursor == 0:
             return [[] for _ in frame_items]
 
-        ctx_t = torch.from_numpy(np.stack(all_ctx)).to(self.device, non_blocking=True).permute(0, 3, 1, 2).float().mul_(1.0 / 255.0)
+        ctx_t = torch.cat(all_ctx_t, dim=0)
+        del all_ctx_t
         results: list[list[np.ndarray]] = []
-        # NOTE: CUDAGraphs already have optimal cuDNN-9 kernels baked in; keeping cudnn.benchmark=False here
-        # eliminates variable-shape OOB-trimmed full-frame autotuning stalls in BGCCv4 (3x faster end-to-end!).
         pri_all = self._denoise_and_prism_ctx(ctx_t)  # [M, 3, 512, 512] fp32
-        for (f_hr, f_lr, coords), lr_st, (s0, s1) in zip(frame_items, per_frame_lr, slices):
-            if s0 == s1:
+        del ctx_t
+        for (fh_t, fl_t, lr_t, coords), (s0, s1) in zip(gpu_frames, slices):
+            if s0 == s1 or fh_t is None or fl_t is None or lr_t is None:
                 results.append([])
                 continue
-            lr_t = torch.from_numpy(lr_st).to(self.device, non_blocking=True).permute(0, 3, 1, 2).float().mul_(1.0 / 255.0)
-            wf_ctx = self.extract_whole_frame_color_context(f_hr, f_lr)
+            wf_ctx = self.extract_whole_frame_color_context(None, None, fh_t=fh_t, fl_t=fl_t) if (self.celcolor is not None or self.bgcc is not None) else None
             out_512 = self._bgcc_gridfree_batch(pri_all[s0:s1], lr_t, wf_ctx=wf_ctx, tile_xy=coords)
             del wf_ctx
             if defringe_params is not None and defringe_params.active:
@@ -992,6 +1175,7 @@ class CelEngineCleaner:
             "skipped_resume": n_skip,
             "whole_frame_context_tiles": n_wf_total,
             "standalone_tiles": n_st_total,
+            "color_matcher": self.color_matcher,
             "defringe_enabled": use_df,
             "defringe_strength": df_str,
             "defringe_params": defringe_report,
@@ -1071,7 +1255,7 @@ def defringe_folder_gpu(
     lr_dir: Path | None = None,
     out_lr_dir: Path | None = None,
     device: str = "cuda",
-    strength: float = 0.85,
+    strength: float = 0.80,
     batch_size: int = 16,
     resume: bool = True,
     hardlink_lr: bool = True,

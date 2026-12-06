@@ -3,4 +3,5 @@ torch
 numpy
 opencv-python
 safetensors
-triton-windows
+# Optional (only needed if opting into --cleaner legacy):
+# triton-windows

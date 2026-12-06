@@ -33,20 +33,24 @@ CelEngine takes the two video files as they are. It finds each shot of the older
 picks the matching drawing, aligns the Blu-ray frame to it, and writes 512 px Blu-ray tiles with matching
 256 px tiles of the older release. When the older release's frame is a blend of two drawings, the frame
 before and the frame after it are tried instead. Text that is in one copy only, borders and repeated tiles
-are left out. An optional last step cleans the Blu-ray tiles and corrects colour fringing at line edges
-(red and blue shifted against green, and warm rims).
+are left out. With `--clean`, a self-contained pure-PyTorch cleaning pipeline runs inline using bundled
+portable weights: **CelPurify-T V2** (up to 9-frame tile-temporal denoising and decompression), **CelColor V2.6**
+(whole-frame pure-color matching with zero full-resolution pixel convolutions), and **DeFringe V6.0**
+(green-locked, anti-ringing lateral chromatic aberration and red halation removal).
 
 ## Requirements
 
 - Windows with an NVIDIA GPU (CUDA)
 - Python 3.12
 - `ffmpeg` and `ffprobe` on the path. The fast scan uses NVDEC and `scale_cuda`; pass `--no-nvdec` to decode on the CPU.
-- Python packages, see `requirements.txt`: `torch`, `numpy`, `opencv-python`, `safetensors`, `triton-windows`
-- **Optional (only for `--clean` / `clean`):** [VSR-Dataset-Creator](https://github.com/bendelmusic/VSR-Dataset-Creator) by Bendel
-  with its three model files (`1x_bndl_animedenoise_v3.safetensors`, `prism_h264_scunet.safetensors`, `2x_bndl_anicc.safetensors`).
-  Install it in your environment or set `CELENGINE_VSR_DIR=/path/to/VSR-Dataset-Creator`. It is loaded lazily only when
-  cleaning is requested, so `build`, `batch`, `collect`, `defringe`, `queue`, `status`, `match`, `qc` and `guide` all work
-  without it.
+- Python packages, see `requirements.txt`: `torch`, `numpy`, `opencv-python`, `safetensors` (`triton-windows` is only needed if opting into `--cleaner legacy`)
+- **Bundled portable cleaning weights (included in `celengine/weights/`, zero external repo required for `--clean` / `clean`):**
+  - `celpurify_v2_prod.safetensors` (14.6 MB — CelPurify-T V2 tile-temporal cleaner, `T <= 9`)
+  - `celcolor_v2_prod.safetensors` (4.0 MB — CelColor V2.6 whole-frame pure-color matcher)
+- **Optional (only if opting into `--cleaner legacy` or `--color-matcher bgcc`):** [VSR-Dataset-Creator](https://github.com/bendelmusic/VSR-Dataset-Creator) by Bendel
+  with its model files (`1x_bndl_animedenoise_v3.safetensors`, `prism_h264_scunet.safetensors`, `2x_bndl_anicc.safetensors`).
+  Install it in your environment or set `CELENGINE_VSR_DIR=/path/to/VSR-Dataset-Creator`. Default `--clean`, `clean`, `build`,
+  `batch`, `collect`, `defringe`, `queue`, `status`, `match`, `qc` and `guide` all run standalone without it.
 
 Downloaded automatically on first run (into `celengine/weights/` and `torch.hub` cache):
 - SEA-RAFT-M weights (`searaft_spring_m.safetensors`)
@@ -75,7 +79,7 @@ One film or episode:
 python -I celengine_cli.py build "bluray.mkv" "dvd.mkv" --out "exports\show_ep01" --name show_ep01 --contact-sheet --resume
 ```
 
-Add `--analog` for LaserDisc or VHS, and `--clean` to clean the Blu-ray tiles in the same run.
+Add `--analog` for LaserDisc or VHS, and `--clean` to run the built-in cleaner (`CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> DeFringe V6.0`) inline. Useful cleaning flags: `--temporal-frames {1,3,5,7,9}` (default `9`), `--color-matcher {celcolor,bgcc,none}` (default `celcolor`), `--cleaner {celpurify,legacy}` (default `celpurify`), `--defringe-strength 0.80`, `--no-defringe`.
 
 A whole library:
 
@@ -105,8 +109,8 @@ Optional keys per job: `scale`, `tile_size`, `tiles_per_frame`, `burst_radius`, 
 | `queue --out <jobs.json>` | Make or extend a job list from folders, single pairs or existing exports |
 | `batch <jobs.json> --out-root <dir>` | Run a job list |
 | `collect --input <dir> --out <dir>` | Merge exports into `hr/` and `lr/`, drop cross-episode repeats |
-| `clean <dir> --out <dir>` | Clean Blu-ray tiles of an existing export (includes automatic optical de-fringe) |
-| `defringe <dir> --out <dir>` | Standalone GPU optical de-fringe and warm-rim fix on already-cleaned tiles (no VSR-Dataset-Creator needed) |
+| `clean <dir> --out <dir>` | Clean Blu-ray tiles of an existing export (`CelPurify-T V2 -> CelColor V2.6 -> DeFringe V6.0`) |
+| `defringe <dir> --out <dir>` | Standalone GPU V6.0 green-locked optical de-fringe and red de-halation on already-cleaned tiles |
 | `status <dir>` | Show progress of a running or finished build, batch or collect |
 | `match <hr> <lr> --out <dir>` | Shot matching only |
 | `qc <sources> --out <dir>` | Check existing tile pairs |
@@ -144,7 +148,7 @@ exports/show_ep01/
   tiles_cleaned/lr/       256 x 256 tiles, same file names
   manifest.json
   status.json, pipeline.jsonl
-  contact_sheet_v7.jpg    with --contact-sheet
+  contact_sheet_v8.jpg    with --contact-sheet
 ```
 
 The tile folder is called `tiles_cleaned` whether or not `--clean` ran; `hr_cleaned` in `manifest.json` says which.
@@ -158,7 +162,7 @@ see [its licence file](celengine/_searaft_core/LICENSE).
 
 ## Credits
 
-- [VSR-Dataset-Creator](https://github.com/bendelmusic/VSR-Dataset-Creator) by Bendel: optional HR cleaning models and loader (`--clean` / `clean`)
+- [VSR-Dataset-Creator](https://github.com/bendelmusic/VSR-Dataset-Creator) by Bendel: optional legacy HR cleaning backend (`--cleaner legacy` / `--color-matcher bgcc`)
 - [SEA-RAFT](https://github.com/princeton-vl/SEA-RAFT): optical flow. `celengine/_searaft_core` contains its code under BSD-3-Clause (see `celengine/_searaft_core/LICENSE`).
 - [DINOv2](https://github.com/facebookresearch/dinov2): frame and tile descriptors
 - [ConvNeXt](https://github.com/facebookresearch/ConvNeXt) & [SparK](https://github.com/keyu-tian/SparK): local agreement backbone and ImageNet-1K pretrained weights

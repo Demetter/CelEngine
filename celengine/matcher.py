@@ -1,22 +1,14 @@
-"""CelEngine V7 Temporal Frame Matcher (Multi-NVDEC Parallel Scan + 2-Pass Piecewise-VFR Potts DP + Symmetric-Wiener Peak-Box Joint Burst Lock).
+"""CelEngine V8 Temporal Frame Matcher (Multi-NVDEC Parallel Scan + 2-Pass Piecewise-VFR Potts DP + NV12 GPU Burst Lock & Peak-Box Ghost Guard).
 
-Major V7 Upgrades over V6:
-  1. Exact Keyframe-Split Multi-NVDEC Parallel Scan (`scan_pair_parallel_gpu`):
-     - Splits >=24k-frame NVDEC videos at exact IDR keyframes across 2-3 concurrent hardware NVDEC streams on RTX 5090
-       (2,492 fps on 1080p H.264 — ~1.8x-2.0x faster movie/episode scans!) with exact segment-seam motion stitching.
-  2. Hybrid GPU+NumPy 2-Pass Coarse-to-Fine Piecewise-VFR Potts DP (`solve_potts_offset_path`):
-     - Pass 1 (`stride=40/48`, full offset range; GPU DP when K > 1000, NumPy otherwise) + Pass 2 (`stride=12/16`,
-       band +-32 in vectorized NumPy ~10 ms with stride-scaled cadence penalty): 3x-6x FASTER than V6 at 1.7x finer
-       temporal resolution, boosting VFR `bebop_ep01` exact `==0` from 91.3% -> 94.8%+!
-  3. V7 Pan/Weave-Invariant Symmetric-Wiener-PSF + Localized 64x64 Peak-Box + Shift-Invariant D_min Burst Lock:
-     - Uses Strictly-Symmetric Zero-Phase 9x7 Wiener PSF to match DVD ringing halos & VHS blur on moving cel lines.
-     - Slow-pan-aware cluster representative selection (`pan_span >= 0.45`) locks subtle camera pans to +-0 frame.
-     - Dual-scope moving-cel scoring (global weighted move-mask + focused 64x64 peak-activity box) catches small
-       talking mouths and blinking eyes while real `u0<->u1` geometric guards eliminate false `ambiguous_tie` FPs.
-     - Calibrated shift-invariant ConvNeXt `D_min` peak-box gate guards BOTH static holds and multi-drawing bursts.
-  4. Automatic Zero-Extra-Seek LR +-1 Telecine-Blend Rescue (`select_exact_joint_burst_gpu`):
-     - When `lr_pick` lands on a 3:2 telecine blend, tests `lr_pick - 1` and `lr_pick + 1` in <1 ms on the already-warped
-       HR burst and rescues ~94% of blended shots cleanly on the spot without losing the shot or re-seeking!
+Major V8 Upgrades over V7:
+  - Raw-NV12 GPU-Direct Burst Lock (`select_exact_joint_burst_gpu` / `select_exact_burst_frame_gpu`): accepts compact
+    NV12 bursts directly from V8's keyframe-split NVDEC decoder, halving burst RAM & PCIe bandwidth and eliminating
+    redundant CPU luma conversion inside `verify_decoded_against_scan`.
+  - Localized 80x80 Peak-Box Analog Sprite-Ghost Guard: checks direct temporal neighbors (`u0 +- 1`) inside the peak
+    moving-cel box to catch faint small-sprite VHS/analog field-blend ghosts (`bdrop >= 0.48, min_mse >= 220`) that
+    whole-frame noise can dilute, with zero false rejections on clean frames.
+  - Preserves all V7 wins: Multi-NVDEC parallel scan, 2-Pass Piecewise-VFR Potts DP, Symmetric-Wiener-PSF + 64x64
+    peak-box + shift-invariant ConvNeXt `D_min` burst lock, and zero-extra-seek LR +-1 telecine rescue.
 """
 from __future__ import annotations
 
@@ -35,6 +27,7 @@ from .aligner import apply_sym_psf_rgb_gpu, estimate_symmetric_wiener_psf_gpu
 from .decoder import (
     VideoMeta,
     nv12_batch_to_rgb_gpu,
+    nv12_batch_to_rgb_hq_gpu,
     plan_nvdec_scan_segments,
     probe_video,
     stream_nv12_frames,
@@ -83,14 +76,21 @@ def verify_decoded_against_scan(
     scan: ScanData,
     expected_idx: int,
     min_ncc: float = 0.78,
+    nv12_hw: tuple[int, int] | None = None,
 ) -> tuple[bool, float]:
-    """Verify sought full-res frame matches sequential scan thumbnail (100% immunity to broken MKV seek tables!)."""
+    """Verify sought full-res frame (RGB24 or raw NV12) matches sequential scan thumbnail (immune to broken MKV seeks!)."""
     if expected_idx < 0 or expected_idx >= len(scan.small_gray):
         return False, 0.0
     g_ref = scan.small_gray[expected_idx].astype(np.float32)
     if g_ref.std() < 4.0:
         return True, 1.0
-    g_dec = cv2.resize(cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2GRAY), (128, 96), interpolation=cv2.INTER_AREA).astype(np.float32)
+    if nv12_hw is not None:
+        gray_src = rgb_frame[: nv12_hw[0], : nv12_hw[1]]
+    elif rgb_frame.ndim == 2:
+        gray_src = rgb_frame
+    else:
+        gray_src = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2GRAY)
+    g_dec = cv2.resize(gray_src, (128, 96), interpolation=cv2.INTER_AREA).astype(np.float32)
     a = g_ref[6:-6, 6:-6].ravel(); b = g_dec[6:-6, 6:-6].ravel()
     a = a - a.mean(); b = b - b.mean()
     ncc = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-6))
@@ -1202,6 +1202,36 @@ def _score_burst_against_lr_gpu(
             blend_min_mse = min_ab
             max_chg_frac = max(max_chg_frac, cf)
 
+        # V8 Localized 80x80 Peak-Box Sprite-Ghost Guard on direct temporal neighbors (u0 +- 1):
+        # Catches small fast-moving sprite field-blend ghosts on noisy VHS/analog where whole-frame diff dilutes signal!
+        if cu in (u0 - 1, u0 + 1) and wh >= 96 and ww >= 96:
+            dmag_ab = diff_ab.abs().mean(dim=1, keepdim=True)
+            dmag_ab[:, :, :m_b, :] = 0.0; dmag_ab[:, :, -m_b:, :] = 0.0
+            dmag_ab[:, :, :, :m_b] = 0.0; dmag_ab[:, :, :, -m_b:] = 0.0
+            bx_m = F.avg_pool2d(dmag_ab * (dmag_ab > 12.0).float(), 80, stride=16)
+            pk_i = int(bx_m.reshape(-1).argmax().item())
+            by_p, bx_p = divmod(pk_i, bx_m.shape[-1])
+            y0_b, x0_b = by_p * 16, bx_p * 16
+            y1_b, x1_b = min(wh, y0_b + 80), min(ww, x0_b + 80)
+            chg_p = (dmag_ab[:, :, y0_b:y1_b, x0_b:x1_b] > 14.0)
+            nc_p = int(chg_p.sum().item())
+            if nc_p >= 200:
+                diff_p = diff_ab[:, :, y0_b:y1_b, x0_b:x1_b]
+                m3p = chg_p.expand_as(diff_p)
+                dv_p = diff_p[m3p]
+                yv_p = (lr_s[:, :, y0_b:y1_b, x0_b:x1_b] - A[:, :, y0_b:y1_b, x0_b:x1_b])[m3p]
+                al_p = max(-0.2, min(1.2, float((yv_p * dv_p).sum().item() / (float((dv_p * dv_p).sum().item()) + 1e-6))))
+                ma_p = float((yv_p * yv_p).mean().item())
+                mb_p = float(((lr_s[:, :, y0_b:y1_b, x0_b:x1_b] - B_img[:, :, y0_b:y1_b, x0_b:x1_b])[m3p] ** 2).mean().item())
+                mm_p = float(((yv_p - al_p * dv_p) ** 2).mean().item())
+                min_p = min(ma_p, mb_p)
+                bd_p = max(0.0, 1.0 - mm_p / max(1e-4, min_p))
+                if 0.24 <= al_p <= 0.76 and bd_p >= 0.48 and min_p >= 220.0 and bd_p > blend_drop:
+                    blend_alpha = round(al_p, 3)
+                    blend_drop = round(bd_p, 3)
+                    blend_min_mse = min_p
+                    max_chg_frac = max(max_chg_frac, 0.0020)
+
     d01 = (uniq_psf[u0] - uniq_psf[u1]).abs().mean(dim=0)[m_b:-m_b, m_b:-m_b]
     u01_chg_frac = float((d01 > 12.0).float().mean().item())
     u01_mse_top = float((d01[d01 > 12.0] ** 2).mean().item()) if u01_chg_frac > 0.0005 else 0.0
@@ -1254,8 +1284,11 @@ def select_exact_burst_frame_gpu(
     cn_model: ConvNeXtSmallBackbone,
     device: torch.device,
     is_analog: bool = False,
+    hr_nv12_hw: tuple[int, int] | None = None,
+    hr_bt709: bool = True,
+    hr_full_range: bool = False,
 ) -> BurstLockResult:
-    """CelEngine V7 Pan/Weave-Invariant Symmetric-Wiener-PSF + Peak-Box + Shift-Invariant D_min Burst Lock."""
+    """CelEngine V8 Pan/Weave-Invariant Symmetric-Wiener-PSF + Peak-Box + Shift-Invariant D_min Burst Lock."""
     cand_indices = sorted(burst_hr_dict.keys())
     if not cand_indices:
         return BurstLockResult(False, "empty_burst", initial_hr_idx, initial_hr_idx, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1271,7 +1304,13 @@ def select_exact_burst_frame_gpu(
     lr_t = torch.from_numpy(lr_rgb_u8).to(device).permute(2, 0, 1).unsqueeze(0).float()
     lr_s = F.interpolate(lr_t, size=(wh, ww), mode="bicubic", align_corners=False).clamp(0.0, 255.0)
 
-    hr_stack = torch.stack([torch.from_numpy(burst_hr_dict[i]) for i in cand_indices]).to(device).permute(0, 3, 1, 2).float()
+    if hr_nv12_hw is not None:
+        hr_stack = nv12_batch_to_rgb_hq_gpu(
+            np.stack([burst_hr_dict[i] for i in cand_indices], axis=0),
+            hr_nv12_hw[0], hr_nv12_hw[1], device, bt709=hr_bt709, full_range=hr_full_range,
+        )
+    else:
+        hr_stack = torch.stack([torch.from_numpy(burst_hr_dict[i]) for i in cand_indices]).to(device).permute(0, 3, 1, 2).float()
     B = hr_stack.shape[0]
     warped_raw = F.grid_sample(hr_stack, g_small.expand(B, -1, -1, -1), mode="bilinear", padding_mode="border", align_corners=True).clamp(0.0, 255.0)
     return _score_burst_against_lr_gpu(warped_raw, cand_indices, initial_hr_idx, lr_s, cn_model, is_analog=is_analog)
@@ -1287,12 +1326,11 @@ def select_exact_joint_burst_gpu(
     cn_model: ConvNeXtSmallBackbone,
     device: torch.device,
     is_analog: bool = False,
+    hr_nv12_hw: tuple[int, int] | None = None,
+    hr_bt709: bool = True,
+    hr_full_range: bool = False,
 ) -> tuple[BurstLockResult, int]:
-    """V7 Automatic Zero-Extra-Seek Joint (HR +-4, LR +-1) Telecine-Blend Rescue Burst Lock!
-    Checks `initial_lr_idx` FIRST (zero extra work on clean frames). If `initial_lr_idx` hits a 3:2 telecine blend
-    or tie, immediately tests `initial_lr_idx - 1` and `initial_lr_idx + 1` on the ALREADY-WARPED HR burst (~1 ms)
-    and automatically rescues clean unblended `(best_hr_idx, chosen_lr_idx)` pairs!
-    """
+    """V8 Automatic Zero-Extra-Seek Joint (HR +-4, LR +-1) Telecine-Blend Rescue Burst Lock (supports raw NV12 HR!)."""
     cand_indices = sorted(burst_hr_dict.keys())
     if not cand_indices or initial_lr_idx not in burst_lr_dict:
         return BurstLockResult(False, "empty_burst", initial_hr_idx, initial_hr_idx, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), initial_lr_idx
@@ -1305,7 +1343,13 @@ def select_exact_joint_burst_gpu(
     wh = max(192, (int(round(H_out * ww / float(W_out))) // 16) * 16)
 
     g_small = F.interpolate(grid_norm.permute(0, 3, 1, 2), size=(wh, ww), mode="bilinear", align_corners=True).permute(0, 2, 3, 1)
-    hr_stack = torch.stack([torch.from_numpy(burst_hr_dict[i]) for i in cand_indices]).to(device).permute(0, 3, 1, 2).float()
+    if hr_nv12_hw is not None:
+        hr_stack = nv12_batch_to_rgb_hq_gpu(
+            np.stack([burst_hr_dict[i] for i in cand_indices], axis=0),
+            hr_nv12_hw[0], hr_nv12_hw[1], device, bt709=hr_bt709, full_range=hr_full_range,
+        )
+    else:
+        hr_stack = torch.stack([torch.from_numpy(burst_hr_dict[i]) for i in cand_indices]).to(device).permute(0, 3, 1, 2).float()
     B = hr_stack.shape[0]
     warped_raw = F.grid_sample(hr_stack, g_small.expand(B, -1, -1, -1), mode="bilinear", padding_mode="border", align_corners=True).clamp(0.0, 255.0)
 

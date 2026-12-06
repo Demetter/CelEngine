@@ -330,14 +330,15 @@ class ConvNeXtSmallBackbone(nn.Module):
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1))
 
     @torch.inference_mode()
-    def forward_stages01(self, x_01: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fast Stride-4 (H/4, W/4, 96ch) & Stride-8 (H/8, W/8, 192ch) L2-normalized features (~1 ms/tile!)."""
+    def forward_stages01(self, x_01: torch.Tensor, need_s8: bool = True) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Fast Stride-4 (H/4, W/4, 96ch) & optional Stride-8 (H/8, W/8, 192ch) L2-normalized features."""
         x = (x_01 - self.mean) / self.std
         dtype = torch.bfloat16 if self.use_bf16 else torch.float32
         with torch.amp.autocast(self.device.type, dtype=dtype, enabled=self.use_bf16):
             f4 = self.stages[0](self.downsample_layers[0](x))
-            f8 = self.stages[1](self.downsample_layers[1](f4))
-        return F.normalize(f4.float(), dim=1), F.normalize(f8.float(), dim=1)
+            f8 = self.stages[1](self.downsample_layers[1](f4)) if need_s8 else None
+        f4_n = F.normalize(f4.float(), dim=1)
+        return (f4_n, F.normalize(f8.float(), dim=1)) if f8 is not None else (f4_n, None)
 
 
 def shift_gain_decomposition(
@@ -372,15 +373,17 @@ def shift_gain_decomposition(
 @torch.inference_mode()
 def _min_rgb_dist_5x5(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     B, _, H, W = a.shape
-    bp = F.pad(b, (2, 2, 2, 2), mode="replicate")
-    best = torch.full((B, 1, H, W), 1e6, device=a.device, dtype=a.dtype)
+    fdtype = torch.float16 if a.device.type == "cuda" else a.dtype
+    a_h = a.to(fdtype)
+    bp = F.pad(b.to(fdtype), (2, 2, 2, 2), mode="replicate")
+    best = torch.full((B, 1, H, W), 65000.0, device=a.device, dtype=fdtype)
     for dy in (-2, -1, 0, 1, 2):
         for dx in (-2, -1, 0, 1, 2):
             if (abs(dx) == 2 and abs(dy) == 1) or (abs(dx) == 1 and abs(dy) == 2):
                 continue
-            d = (a - bp[:, :, 2 + dy : 2 + dy + H, 2 + dx : 2 + dx + W]).abs().amax(dim=1, keepdim=True)
+            d = (a_h - bp[:, :, 2 + dy : 2 + dy + H, 2 + dx : 2 + dx + W]).abs().amax(dim=1, keepdim=True)
             best = torch.minimum(best, d)
-    return best
+    return best.float()
 
 
 @torch.inference_mode()
@@ -389,7 +392,7 @@ def detect_unilateral_text_v5_gpu_batch(
     lr_b: torch.Tensor,
     return_mask: bool = True,
 ) -> list[tuple[float, list[tuple[int, int, int, int]], np.ndarray | None]]:
-    """True GPU-Batched Unilateral Text Detector (~0.5 ms/shot at B=8, 100% bit-for-bit identical to single-frame!)."""
+    """True GPU-Batched Unilateral Text Detector (~0.6 ms/shot at B=8, 100% bit-identical to single-frame!)."""
     B, _, H, W = hr_b.shape
     if B == 0:
         return []
@@ -406,8 +409,13 @@ def detect_unilateral_text_v5_gpu_batch(
     hsm, hss = hr_soft.mean((2, 3), keepdim=True), hr_soft.std((2, 3), keepdim=True) + 1e-4
     hr_soft_m = ((hr_soft - hsm) / hss * ls + lm).clamp(0.0, 255.0)
 
-    d_lr = torch.minimum(_min_rgb_dist_5x5(lr_s, hr_s), _min_rgb_dist_5x5(lr_m, hr_s))
-    d_hr = torch.minimum(_min_rgb_dist_5x5(hr_soft, lr_s), _min_rgb_dist_5x5(hr_soft_m, lr_s))
+    # Fuse all 4 (a, b) distance passes into ONE batched 4B FP16 5x5 pass (4x fewer kernel launches!)
+    d_all = _min_rgb_dist_5x5(
+        torch.cat([lr_s, lr_m, hr_soft, hr_soft_m], dim=0),
+        torch.cat([hr_s, hr_s, lr_s, lr_s], dim=0),
+    )
+    d_lr = torch.minimum(d_all[0:B], d_all[B : 2 * B])
+    d_hr = torch.minimum(d_all[2 * B : 3 * B], d_all[3 * B : 4 * B])
 
     def _one_dir_gpu(rgb_raw: torch.Tensor, rgb_oth: torch.Tensor, d_min: torch.Tensor, d_thr: float):
         v_src = rgb_raw.amax(dim=1, keepdim=True)

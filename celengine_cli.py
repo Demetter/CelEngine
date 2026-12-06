@@ -1,28 +1,28 @@
-"""CelEngine V7 Unified CLI — End-to-End 2025-2026 GPU-Native Anime Restoration Dataset Engine.
+"""CelEngine V8 Unified CLI — End-to-End 2025-2026 GPU-Native Anime Restoration Dataset Engine.
 
 Subcommands (ONE maximum-accuracy, minimum-FP mode — no speed compromises):
   1. End-to-End Dataset Build (Auto-Crop -> Multi-NVDEC Parallel Scan -> 2-Pass Piecewise-VFR Potts DP ->
-     Keyframe-Split Streaming Bursts -> Joint (HR +-4, LR +-1) Wiener Peak-Box Telecine-Rescue Burst Lock ->
-     Spectral-Triharmonic LCN TPS B-Spline ESM Align + H_title FFT Fast-Path -> GPU Smart Tiler -> DINOv2 Dedup):
-       python -I tools/celengine_cli.py build <hr_video> <lr_video> --out <dir> [--clean] [--analog] [--tile-size 512]
+     Raw-NV12 Keyframe-Split Streaming Bursts -> Joint (HR +-4, LR +-1) Wiener Peak-Box Rescue + VHS Ghost Guard ->
+     Spectral-Triharmonic Wiener-LCN Matched-Hessian TPS ESM Align + H_title FFT Fast-Path -> GPU Smart Tiler -> DINOv2 Dedup):
+       python -I celengine_cli.py build <hr_video> <lr_video> --out <dir> [--clean] [--analog] [--tile-size 512]
 
   2. Unattended Multi-Show Batch Builder (reuses shared GPU models + cleaner across all jobs):
-       python -I tools/celengine_cli.py batch <jobs.json> --out-root <dir> [--clean] [--resume]
+       python -I celengine_cli.py batch <jobs.json> --out-root <dir> [--clean] [--resume]
 
   3. Cross-Episode Collector & Final Dataset Assembler (OP/ED GPU DINOv2 Dedup + Optional Native GPU HR Clean):
-       python -I tools/celengine_cli.py collect --input <exports_root> --out <final_dataset> [--clean] [--hardlink] [--resume]
+       python -I celengine_cli.py collect --input <exports_root> --out <final_dataset> [--clean] [--hardlink] [--resume]
 
-  4. Standalone Native GPU HR Cleaner (GateRV3 -> FastPrism576 +32px Halo -> Whole-Frame Grid-Free BGCCv4):
-       python -I tools/celengine_cli.py clean <input_dir> --out <out_dir> [--aligned-full <dir>] [--hardlink] [--resume]
+  4. Standalone Native GPU HR Cleaner (Portable CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> V6.0 Surgical Optical De-Fringe):
+       python -I celengine_cli.py clean <input_dir> --out <out_dir> [--aligned-full <dir>] [--hardlink] [--resume]
 
   5. Temporal Frame Matching Only:
-       python -I tools/celengine_cli.py match <hr_video> <lr_video> --out <dir>
+       python -I celengine_cli.py match <hr_video> <lr_video> --out <dir>
 
   6. Unified Maximum-Accuracy, Minimum-FP V5 QC Engine (CRC <=2% FP + 7/7 Unilateral Text Detector):
-       python -I tools/celengine_cli.py qc <sources... | --all> --out <dir> [--sheet <dir>] [--summary-csv <csv>]
+       python -I celengine_cli.py qc <sources... | --all> --out <dir> [--sheet <dir>] [--summary-csv <csv>]
 
   7. Reproducible One-Command Live Benchmark Suite (verifies EVERY V5 metric directly through production code!):
-       python -I tools/celengine_cli.py bench [--out <dir>]
+       python -I celengine_cli.py bench [--out <dir>]
 """
 from __future__ import annotations
 
@@ -57,17 +57,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from celengine.aligner import CelEngineAligner
 from celengine.cleaner import CelEngineCleaner, defringe_folder_gpu
+
+
+def _resolve_color_matcher(args) -> tuple[str, str | None]:
+    if bool(getattr(args, "no_bgcc", False)):
+        return "none", None
+    cm = str(getattr(args, "color_matcher", "celcolor")).lower()
+    cw = getattr(args, "celcolor_weights", None)
+    return cm, cw
 from celengine.decoder import (
+    can_stream_nv12_bursts,
     detect_content_crop,
     detect_content_crops_parallel,
     fetch_burst_single,
     fetch_frame_exact,
     fetch_frames_parallel,
+    meta_color_flags,
     probe_video,
     read_frame_pts,
     read_keyframe_index,
     should_use_keyframe_segment_decode,
     stream_keyframe_segmented_frames,
+    stream_keyframe_segmented_nv12,
 )
 from celengine.matcher import (
     match_shots_precise,
@@ -210,7 +221,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
     if getattr(args, "resume", False) and (out / "manifest.json").exists():
         try:
             old_m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-            if old_m.get("status") == "complete" and old_m.get("version") == "celengine_v7" and (not want_clean or old_m.get("hr_cleaned", False)):
+            if old_m.get("status") == "complete" and old_m.get("version") in ("celengine_v7", "celengine_v8") and (not want_clean or old_m.get("hr_cleaned", False)):
                 if not json_log:
                     print(f"[RESUME] Skipping already-complete V7 build -> {out} ({old_m.get('tiles_kept', 0)} tiles, hr_cleaned={old_m.get('hr_cleaned', False)})", flush=True)
                 return 0
@@ -261,7 +272,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
             cn = ConvNeXtSmallBackbone(device=args.device, bf16=True)
             aligner = CelEngineAligner(flow, dino, cn)
 
-        _log(f"[2/{stages_total}] V7 Multi-NVDEC Parallel Scan & 2-Pass Piecewise-VFR Potts-Jump DP...")
+        _log(f"[2/{stages_total}] V8 Multi-NVDEC Parallel Scan & 2-Pass Piecewise-VFR Potts-Jump DP...")
         t_scan = time.perf_counter()
         est_tot_f = hr_meta.frame_count + lr_meta.frame_count
         telem.start_stage("nvdec_scan", 2, total=est_tot_f, unit="frames")
@@ -317,26 +328,67 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
         del cal_hr_f, cal_lr_f, cal_pairs
         _log(f"      Fitted static field + H_title(fft_ready={aligner.title_homography is not None}) in {time.perf_counter()-t_st:.2f}s")
 
-        # [4-5/N] V7 Double-Buffered Keyframe-Split NVDEC (dense episodes) / 16w Streaming Seek (sparse films) +
-        #         Batched GPU Align (B=8) + Joint (HR +-rad, LR +-1) Wiener Peak-Box Telecine-Rescue + GPU Tiler!
-        rad = int(args.burst_radius)
+        # [4-5/N] V8 Double-Buffered Zero-Swscale Raw-NV12 Keyframe-Split NVDEC / 16w Streaming Seek +
+        #         Batched GPU Align (B=8) + NV12 Joint (HR +-rad, LR +-1) Wiener Peak-Box Rescue + GPU Tiler!
+        cleaner_backend = str(getattr(args, "cleaner", "celpurify")).lower()
+        temporal_frames = max(1, min(9, int(getattr(args, "temporal_frames", 9))))
+        celpurify_weights = getattr(args, "celpurify_weights", None)
+        color_matcher, celcolor_weights = _resolve_color_matcher(args)
+        use_bgcc = color_matcher != "none"
+        want_df_build = not bool(getattr(args, "no_defringe", False))
+        df_str_build = float(getattr(args, "defringe_strength", 0.80))
+        inline_celpurify = want_clean and (not args.no_tiles) and (cleaner_backend == "celpurify")
+        rad = max(int(args.burst_radius), temporal_frames // 2) if inline_celpurify else int(args.burst_radius)
         gpu_bs = 8
         dec_workers = 16
         in_flight_window = 28
+        hr_bt709, hr_full_range = meta_color_flags(hr_meta)
         use_kf_seg = should_use_keyframe_segment_decode(hr_meta, len(shots), use_nvdec=not args.no_nvdec, pts_kf=hr_pk)
         lr_use_kf_global = should_use_keyframe_segment_decode(lr_meta, len(shots), use_nvdec=not args.no_nvdec, pts_kf=lr_pk)
+        hr_nv12_ok = can_stream_nv12_bursts(hr_meta, crop=hr_crop, use_nvdec=not args.no_nvdec)
         hr_hw_kf = (not args.no_nvdec) and ("10" not in hr_meta.pix_fmt.lower()) and ("12" not in hr_meta.pix_fmt.lower())
-        dec_mode_lbl = ("4-Seg Keyframe-Split NVDEC" if hr_hw_kf else "4-Seg Keyframe-Split CPU") if use_kf_seg else f"Streaming Seek ({dec_workers}w)"
-        _log(f"[4/{stages_total}] {dec_mode_lbl} + V7 Batched GPU Align (B={gpu_bs}) + Joint (HR+-{rad}, LR+-1) Rescue + GPU Tiler ({len(shots)} shots)...")
+        if use_kf_seg:
+            dec_mode_lbl = "4-Seg Raw-NV12 NVDEC" if hr_nv12_ok else ("4-Seg Keyframe-Split NVDEC" if hr_hw_kf else "4-Seg Keyframe-Split CPU")
+        else:
+            dec_mode_lbl = f"Streaming Seek ({dec_workers}w)"
+        _log(f"[4/{stages_total}] {dec_mode_lbl} + V8 Batched GPU Align (B={gpu_bs}) + Joint (HR+-{rad}, LR+-1) Rescue + GPU Tiler ({len(shots)} shots)...")
         t_al = time.perf_counter()
 
         kept_seqs: list[dict] = []
         all_tiles: list[dict] = []
         rejected_counts: dict[str, int] = {}
         burst_shifts_hist: dict[int, int] = {}
+        temporal_t_hist: dict[int, int] = {}
         lr_rescues_count = 0
         png_pool = ThreadPoolExecutor(max_workers=8)
         png_futs: deque = deque()
+
+        inline_cleaner = None
+        inline_clean_tiles = 0
+        inline_clean_sec = 0.0
+        if inline_celpurify:
+            inline_cleaner = models_bundle.get("cleaner") if models_bundle is not None else None
+            if (
+                inline_cleaner is None
+                or getattr(inline_cleaner, "backend", None) != "celpurify"
+                or getattr(inline_cleaner, "color_matcher", None) != color_matcher
+            ):
+                inline_cleaner = CelEngineCleaner(
+                    device=args.device,
+                    tile_size=args.tile_size,
+                    compile_models=not bool(getattr(args, "no_compile", False)),
+                    defringe=want_df_build,
+                    defringe_strength=df_str_build,
+                    n_tiles_hint=(0 if models_bundle is not None else max(1, len(shots) * args.tiles_per_frame)),
+                    backend="celpurify",
+                    celpurify_weights=celpurify_weights,
+                    temporal_frames=temporal_frames,
+                    use_bgcc=use_bgcc,
+                    color_matcher=color_matcher,
+                    celcolor_weights=celcolor_weights,
+                )
+                if models_bundle is not None:
+                    models_bundle["cleaner"] = inline_cleaner
 
         def _drain_png_pool(limit: int = 48):
             while len(png_futs) > limit:
@@ -349,41 +401,68 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
             burst_hr = fetch_burst_single(hr_meta, h_ids, crop=hr_crop, threads=2, frame_pts=hr_pts)
             burst_lr = fetch_burst_single(lr_meta, l_ids, crop=lr_crop, threads=1, frame_pts=lr_pts) if l_ids else {}
             if hp_try not in burst_hr or lp_try not in burst_lr:
-                return (s, hp_try, lp_try, None, None, "decode_missing")
+                return (s, hp_try, lp_try, None, None, "decode_missing", None)
             ok_hr, _ = verify_decoded_against_scan(burst_hr[hp_try], hr_scan, hp_try, min_ncc=0.72)
             ok_lr, _ = verify_decoded_against_scan(burst_lr[lp_try], lr_scan, lp_try, min_ncc=0.72)
             if not ok_hr or not ok_lr:
-                return (s, hp_try, lp_try, None, None, "seek_thumbnail_mismatch")
-            return (s, hp_try, lp_try, burst_hr, burst_lr, None)
+                return (s, hp_try, lp_try, None, None, "seek_thumbnail_mismatch", None)
+            return (s, hp_try, lp_try, burst_hr, burst_lr, None, None)
 
         def _decode_wave_kf(wave_items: list[tuple]) -> list[tuple]:
-            """Decode an entire wave (up to ~150 shots) using 4-seg keyframe-split HR + 2-seg LR with automatic single-shot fallback."""
+            """Decode an entire wave using 4-seg Raw-NV12 HR NVDEC + 4-seg CPU/2-seg NVDEC RGB24 LR with parallel per-side fallback."""
             h_want = sorted({idx for _, hp, _ in wave_items for idx in range(hp - rad, hp + rad + 1) if 0 <= idx < hr_n_dec})
             l_want = sorted({idx for _, _, lp in wave_items for idx in range(lp - 1, lp + 2) if 0 <= idx < lr_n_dec})
+            lr_pf = lr_meta.pix_fmt.lower()
+            lr_cpu_segs = 4 if ("yuvj" in lr_pf or "10" in lr_pf or "12" in lr_pf or lr_meta.height <= 576) else 2
             with ThreadPoolExecutor(max_workers=2) as ex2:
-                f_hr = ex2.submit(stream_keyframe_segmented_frames, hr_meta.path, h_want, hr_crop, 4, not args.no_nvdec, hr_pk)
+                f_hr = ex2.submit(stream_keyframe_segmented_nv12, hr_meta.path, h_want, hr_crop, 4, not args.no_nvdec, hr_pk)
                 if lr_use_kf_global:
-                    f_lr = ex2.submit(stream_keyframe_segmented_frames, lr_meta.path, l_want, lr_crop, 2, not args.no_nvdec, lr_pk)
+                    f_lr = ex2.submit(stream_keyframe_segmented_frames, lr_meta.path, l_want, lr_crop, lr_cpu_segs, not args.no_nvdec, lr_pk)
                 else:
                     f_lr = ex2.submit(fetch_frames_parallel, lr_meta.path, l_want, True, lr_crop, None, 8, 1, lr_pts)
-                hr_map = f_hr.result()
+                hr_map, hr_nv12_hw = f_hr.result()
                 lr_map = f_lr.result()
-            out_items: list[tuple] = []
-            for item in wave_items:
+
+            out_items: list[tuple | None] = [None] * len(wave_items)
+            fb_jobs: list[tuple[int, tuple, dict | None, dict | None, bool, bool]] = []
+            for pos_i, item in enumerate(wave_items):
                 s, hp_try, lp_try = item
                 b_hr = {idx: hr_map[idx] for idx in range(hp_try - rad, hp_try + rad + 1) if idx in hr_map}
                 b_lr = {idx: lr_map[idx] for idx in range(lp_try - 1, lp_try + 2) if idx in lr_map}
-                ok = (hp_try in b_hr) and (lp_try in b_lr)
-                if ok:
-                    ok_h, _ = verify_decoded_against_scan(b_hr[hp_try], hr_scan, hp_try, min_ncc=0.72)
-                    ok_l, _ = verify_decoded_against_scan(b_lr[lp_try], lr_scan, lp_try, min_ncc=0.72)
-                    ok = ok_h and ok_l
-                if ok:
-                    out_items.append((s, hp_try, lp_try, b_hr, b_lr, None))
+                ok_h = (hp_try in b_hr) and verify_decoded_against_scan(b_hr[hp_try], hr_scan, hp_try, min_ncc=0.72, nv12_hw=hr_nv12_hw)[0]
+                ok_l = (lp_try in b_lr) and verify_decoded_against_scan(b_lr[lp_try], lr_scan, lp_try, min_ncc=0.72)[0]
+                if ok_h and ok_l:
+                    out_items[pos_i] = (s, hp_try, lp_try, b_hr, b_lr, None, hr_nv12_hw)
                 else:
-                    # Seamless single-shot exact seek fallback if any segment shot missed!
-                    out_items.append(_decode_and_verify_shot(item))
-            return out_items
+                    fb_jobs.append((pos_i, item, b_hr if ok_h else None, b_lr if ok_l else None, ok_h, ok_l))
+
+            if fb_jobs:
+                def _fix_one(job: tuple):
+                    pos_i, item, keep_hr, keep_lr, ok_h, ok_l = job
+                    s, hp_try, lp_try = item
+                    if keep_hr is not None:
+                        b_hr_f, nv_hw_f = keep_hr, hr_nv12_hw
+                    else:
+                        h_ids = [idx for idx in range(hp_try - rad, hp_try + rad + 1) if 0 <= idx < hr_n_dec]
+                        b_hr_f = fetch_burst_single(hr_meta, h_ids, crop=hr_crop, threads=2, frame_pts=hr_pts)
+                        nv_hw_f = None
+                        ok_h = (hp_try in b_hr_f) and verify_decoded_against_scan(b_hr_f[hp_try], hr_scan, hp_try, min_ncc=0.72)[0]
+                    if keep_lr is not None:
+                        b_lr_f = keep_lr
+                    else:
+                        l_ids = [idx for idx in range(lp_try - 1, lp_try + 2) if 0 <= idx < lr_n_dec]
+                        b_lr_f = fetch_burst_single(lr_meta, l_ids, crop=lr_crop, threads=1, frame_pts=lr_pts) if l_ids else {}
+                        ok_l = (lp_try in b_lr_f) and verify_decoded_against_scan(b_lr_f[lp_try], lr_scan, lp_try, min_ncc=0.72)[0]
+                    if hp_try not in b_hr_f or lp_try not in b_lr_f:
+                        return pos_i, (s, hp_try, lp_try, None, None, "decode_missing", None)
+                    if not ok_h or not ok_l:
+                        return pos_i, (s, hp_try, lp_try, None, None, "seek_thumbnail_mismatch", None)
+                    return pos_i, (s, hp_try, lp_try, b_hr_f, b_lr_f, None, nv_hw_f)
+
+                with ThreadPoolExecutor(max_workers=min(12, len(fb_jobs))) as fb_ex:
+                    for pos_i, fixed in fb_ex.map(_fix_one, fb_jobs):
+                        out_items[pos_i] = fixed
+            return out_items  # type: ignore[return-value]
 
         def _record_fail(s, rk: str, is_fallback: bool, next_fallbacks: list):
             if (not is_fallback) and s.hr_pick_alt >= 0 and s.lr_pick_alt >= 0:
@@ -391,52 +470,77 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
             else:
                 rejected_counts[rk] = rejected_counts.get(rk, 0) + 1
 
+        def _align_mixed_batch(hr_frames: list[np.ndarray], lr_frames: list[np.ndarray], nv12_flags: list[tuple[int, int] | None]):
+            """Run align_batch seamlessly whether batch is uniform NV12, uniform RGB24, or mixed fallback."""
+            if all(f == nv12_flags[0] for f in nv12_flags):
+                return aligner.align_batch(
+                    hr_frames, lr_frames,
+                    target_hw=(target_h, target_w), lr_sar=lr_meta.sar, is_analog=is_analog,
+                    use_static_field=use_static, use_iclk=True, run_text_check=True,
+                    return_maps=True, keep_gpu_maps=True,
+                    hr_nv12_hw=nv12_flags[0], hr_bt709=hr_bt709, hr_full_range=hr_full_range,
+                )
+            out_mix: list = [None] * len(hr_frames)
+            groups: dict[tuple[int, int] | None, list[int]] = {}
+            for i_m, nf in enumerate(nv12_flags):
+                groups.setdefault(nf, []).append(i_m)
+            for nf, idxs in groups.items():
+                sub = aligner.align_batch(
+                    [hr_frames[k] for k in idxs], [lr_frames[k] for k in idxs],
+                    target_hw=(target_h, target_w), lr_sar=lr_meta.sar, is_analog=is_analog,
+                    use_static_field=use_static, use_iclk=True, run_text_check=True,
+                    return_maps=True, keep_gpu_maps=True,
+                    hr_nv12_hw=nf, hr_bt709=hr_bt709, hr_full_range=hr_full_range,
+                )
+                for k, r_v in zip(idxs, sub):
+                    out_mix[k] = r_v
+            return out_mix
+
         def _process_gpu_batch(batch_decoded: list[tuple], is_fallback: bool, next_fallbacks: list):
-            """Align, joint (HR +-rad, LR +-1) burst-lock/rescue, relock, tile, and queue async PNG writes."""
-            nonlocal lr_rescues_count
+            """Align, joint (HR +-rad, LR +-1) burst-lock/rescue, relock, tile, optional inline CelPurify-T V2 (T<=9), and queue async PNG writes."""
+            nonlocal lr_rescues_count, inline_clean_tiles, inline_clean_sec
             if not batch_decoded:
                 return
-            al_res = aligner.align_batch(
-                [burst_hr[hp] for _, hp, _, burst_hr, _, _ in batch_decoded],
-                [burst_lr[lp] for _, _, lp, _, burst_lr, _ in batch_decoded],
-                target_hw=(target_h, target_w), lr_sar=lr_meta.sar, is_analog=is_analog,
-                use_static_field=use_static, use_iclk=True, run_text_check=True,
-                return_maps=True, keep_gpu_maps=True,
+            al_res = _align_mixed_batch(
+                [burst_hr[hp] for _, hp, _, burst_hr, _, _, _ in batch_decoded],
+                [burst_lr[lp] for _, _, lp, _, burst_lr, _, _ in batch_decoded],
+                [nv_hw for _, _, _, _, _, _, nv_hw in batch_decoded],
             )
             ready_items = []
             relock_queue = []
-            for pos, ((s, hp_try, lp_try, burst_hr, burst_lr, _), (al_u8, diag, maps)) in enumerate(zip(batch_decoded, al_res)):
+            for pos, ((s, hp_try, lp_try, burst_hr, burst_lr, _, nv_hw), (al_u8, diag, maps)) in enumerate(zip(batch_decoded, al_res)):
                 if not diag.accepted:
                     _record_fail(s, diag.reject_reason.split("(")[0], is_fallback, next_fallbacks)
                     continue
-                bl, chosen_lr = select_exact_joint_burst_gpu(burst_hr, hp_try, burst_lr, lp_try, maps.grid_norm, cn, flow.device, is_analog=is_analog)
+                bl, chosen_lr = select_exact_joint_burst_gpu(
+                    burst_hr, hp_try, burst_lr, lp_try, maps.grid_norm, cn, flow.device,
+                    is_analog=is_analog, hr_nv12_hw=nv_hw, hr_bt709=hr_bt709, hr_full_range=hr_full_range,
+                )
                 if not bl.accepted:
                     _record_fail(s, f"burst_{bl.verdict}", is_fallback, next_fallbacks)
                     continue
                 if chosen_lr != lp_try:
                     lr_rescues_count += 1
                 if bl.best_hr_idx != hp_try or chosen_lr != lp_try:
-                    relock_queue.append((pos, s, hp_try, chosen_lr, burst_hr, burst_lr[chosen_lr], bl))
+                    relock_queue.append((pos, s, hp_try, chosen_lr, burst_hr, burst_lr[chosen_lr], bl, nv_hw))
                 else:
-                    ready_items.append((pos, s, hp_try, chosen_lr, burst_lr[chosen_lr], bl.best_hr_idx, bl, al_u8, diag, maps))
+                    ready_items.append((pos, s, hp_try, chosen_lr, burst_lr[chosen_lr], bl.best_hr_idx, bl, al_u8, diag, maps, burst_hr, nv_hw))
 
             if relock_queue:
-                rl_res = aligner.align_batch(
-                    [burst_hr[bl.best_hr_idx] for _, _, _, _, burst_hr, _, bl in relock_queue],
-                    [lr_rgb for _, _, _, _, _, lr_rgb, _ in relock_queue],
-                    target_hw=(target_h, target_w), lr_sar=lr_meta.sar, is_analog=is_analog,
-                    use_static_field=use_static, use_iclk=True, run_text_check=True,
-                    return_maps=True, keep_gpu_maps=True,
+                rl_res = _align_mixed_batch(
+                    [burst_hr[bl.best_hr_idx] for _, _, _, _, burst_hr, _, bl, _ in relock_queue],
+                    [lr_rgb for _, _, _, _, _, lr_rgb, _, _ in relock_queue],
+                    [nv_hw for _, _, _, _, _, _, _, nv_hw in relock_queue],
                 )
-                for (pos, s, hp_try, chosen_lr, _, lr_rgb, bl), (al_u8, diag, maps) in zip(relock_queue, rl_res):
+                for (pos, s, hp_try, chosen_lr, burst_hr_rl, lr_rgb, bl, nv_hw_rl), (al_u8, diag, maps) in zip(relock_queue, rl_res):
                     if not diag.accepted:
                         _record_fail(s, "relock_" + diag.reject_reason.split("(")[0], is_fallback, next_fallbacks)
                     else:
-                        ready_items.append((pos, s, hp_try, chosen_lr, lr_rgb, bl.best_hr_idx, bl, al_u8, diag, maps))
+                        ready_items.append((pos, s, hp_try, chosen_lr, lr_rgb, bl.best_hr_idx, bl, al_u8, diag, maps, burst_hr_rl, nv_hw_rl))
 
             # Emit strictly in original shot order!
             ready_items.sort(key=lambda x: x[0])
-            for _, s, hp_try, lp_try, lr_rgb, chosen_hr, bl, aligned_hr, diag, maps in ready_items:
+            for _, s, hp_try, lp_try, lr_rgb, chosen_hr, bl, aligned_hr, diag, maps, burst_hr_it, nv_hw_it in ready_items:
                 ol, or_, ot, ob = diag.oob_border_px
                 trim_l = int(math.ceil(ol / args.scale)) * args.scale
                 trim_r = int(math.ceil(or_ / args.scale)) * args.scale
@@ -449,6 +553,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
                     x1_l = lr_rgb.shape[1] - (trim_r // args.scale) if trim_r else lr_rgb.shape[1]
                     hr_save = aligned_hr[trim_t:y1_h, trim_l:x1_h]
                     lr_save = lr_rgb[trim_t // args.scale : y1_l, trim_l // args.scale : x1_l]
+                    trim_box = (trim_l, trim_t, x1_h, y1_h)
                     if maps.aligned_t is not None:
                         maps.aligned_t = maps.aligned_t[:, :, trim_t:y1_h, trim_l:x1_h]
                     if maps.lr_t is not None:
@@ -463,6 +568,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
                         maps.text_boxes = [(bx - trim_l, by - trim_t, bw, bh) for bx, by, bw, bh in maps.text_boxes]
                 else:
                     hr_save, lr_save = aligned_hr, lr_rgb
+                    trim_box = (0, 0, target_w, target_h)
 
                 tile_specs = []
                 if not args.no_tiles:
@@ -474,6 +580,30 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
                         _record_fail(s, "no_clean_tile", is_fallback, next_fallbacks)
                         continue
 
+                # Tile-only temporal CelPurify-T V2 (up to T=9 surrounding frames warped ONLY at tile x,y!)
+                cleaned_hr_tiles: list[np.ndarray] | None = None
+                t_used = 0
+                if inline_celpurify and inline_cleaner is not None and tile_specs:
+                    t_cp0 = time.perf_counter()
+                    cleaned_hr_tiles, t_used = inline_cleaner.clean_frame_tiles_temporal(
+                        full_hr_u8=hr_save,
+                        full_lr_u8=lr_save,
+                        tile_xy=[(ts.x, ts.y) for ts in tile_specs],
+                        burst_hr=burst_hr_it,
+                        chosen_hr=chosen_hr,
+                        grid_norm_full=maps.grid_norm,
+                        trim_box=trim_box,
+                        scale=args.scale,
+                        max_frames=temporal_frames,
+                        nv12_hw=nv_hw_it,
+                        hr_bt709=hr_bt709,
+                        hr_full_range=hr_full_range,
+                        defringe_params=None,
+                    )
+                    inline_clean_sec += time.perf_counter() - t_cp0
+                    inline_clean_tiles += len(cleaned_hr_tiles)
+                    temporal_t_hist[t_used] = temporal_t_hist.get(t_used, 0) + 1
+
                 burst_shifts_hist[bl.burst_shift] = burst_shifts_hist.get(bl.burst_shift, 0) + 1
                 seq_idx = len(kept_seqs)
                 fname = f"seq_{seq_idx:04d}_f000.png"
@@ -481,13 +611,15 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
                 png_futs.append(png_pool.submit(_save_png, lr_dir / fname, lr_save))
 
                 seq_tiles_out = []
-                for ts in tile_specs:
+                for ti, ts in enumerate(tile_specs):
                     tfile = f"{name_tag}__seq_{seq_idx:04d}_f000__x{ts.x}_y{ts.y}.png"
-                    ht = hr_save[ts.y : ts.y + ts.tile_size, ts.x : ts.x + ts.tile_size]
+                    ht = cleaned_hr_tiles[ti] if cleaned_hr_tiles is not None else hr_save[ts.y : ts.y + ts.tile_size, ts.x : ts.x + ts.tile_size]
                     lt = lr_save[ts.lr_y : ts.lr_y + ts.lr_tile_size, ts.lr_x : ts.lr_x + ts.lr_tile_size]
                     png_futs.append(png_pool.submit(_save_png, thr_dir / tfile, ht))
                     png_futs.append(png_pool.submit(_save_png, tlr_dir / tfile, lt))
                     trec = {"sequence_index": seq_idx, "source_frame": fname, "tile_file": tfile, **asdict(ts)}
+                    if t_used > 0:
+                        trec["temporal_T"] = t_used
                     seq_tiles_out.append(trec)
                     all_tiles.append(trec)
 
@@ -507,6 +639,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
                     "burst_cn_gap": bl.cn_gap,
                     "blend_alpha": bl.blend_alpha,
                     "blend_mse_drop": bl.blend_mse_drop,
+                    "temporal_T": t_used,
                     "align_scores": [diag.edge_ncc],
                     "tiles_exported": len(seq_tiles_out),
                     **asdict(diag),
@@ -559,7 +692,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
                         valid_buf: list[tuple] = []
                         for res in decoded_wave:
                             done_shots += 1
-                            s, _, _, _, _, fail_rk = res
+                            s, _, _, _, _, fail_rk, _ = res
                             if fail_rk is not None:
                                 _record_fail(s, fail_rk, is_fallback, next_fallbacks)
                             else:
@@ -589,7 +722,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
                         in_flight.append(dec_pool.submit(_decode_and_verify_shot, pass_items[it_idx]))
                         it_idx += 1
                     done_shots += 1
-                    s, hp_try, lp_try, burst_hr, burst_lr, fail_rk = res
+                    s, hp_try, lp_try, burst_hr, burst_lr, fail_rk, _ = res
                     if fail_rk is not None:
                         _record_fail(s, fail_rk, is_fallback, next_fallbacks)
                     else:
@@ -625,57 +758,123 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
         else:
             _log(f"[6/{stages_total}] Dedup skipped ({len(kept_tiles)} tiles kept)")
 
-        # [7/7] Optional Native GPU HR Cleaning (GateRV3 -> FastPrism576 NHWC +32px Halo -> Whole-Frame Batched BGCCv4 -> Optical De-Fringe)!
+        # [7/7] Native GPU HR Cleaning:
+        #   - Default (`celpurify`): tiles were ALREADY temporally cleaned inline (T<=9 tile-only bursts + Whole-Frame BGCCv4);
+        #     now run fast title-wide Stage 3.5 GPU Optical De-Fringe on surviving deduplicated tiles (~0.5s)!
+        #   - Optional (`legacy`): GateRV3 -> FastPrism576 NHWC +32px Halo -> Whole-Frame Batched BGCCv4 -> Optical De-Fringe.
         hr_cleaned = False
         clean_stats = None
         if want_clean and not args.no_tiles and kept_tiles:
             telem.start_stage("clean_hr", 7, total=len(kept_tiles), unit="tiles")
-            want_df = not bool(getattr(args, "no_defringe", False))
-            df_str = float(getattr(args, "defringe_strength", 0.85))
-            cleaner = models_bundle.get("cleaner") if models_bundle is not None else None
-            if cleaner is None:
-                cleaner = CelEngineCleaner(
-                    device=args.device,
-                    tile_size=args.tile_size,
-                    compile_models=not bool(getattr(args, "no_compile", False)),
-                    defringe=want_df,
-                    defringe_strength=df_str,
+            want_df = want_df_build
+            df_str = df_str_build
+            if inline_celpurify:
+                df_stats = None
+                t_df0 = time.perf_counter()
+                if want_df:
+                    df_stats = defringe_folder_gpu(
+                        hr_dir=thr_dir,
+                        out_hr_dir=thr_dir,
+                        device=args.device,
+                        strength=df_str,
+                        batch_size=16,
+                        resume=False,
+                        hardlink_lr=False,
+                    )
+                dt_df = time.perf_counter() - t_df0
+                tot_f_t = sum(temporal_t_hist.values())
+                mean_t = (
+                    sum(k * v for k, v in temporal_t_hist.items()) / tot_f_t
+                    if tot_f_t > 0
+                    else 0.0
                 )
-                if models_bundle is not None:
-                    models_bundle["cleaner"] = cleaner
-            c_recs = [
-                {
-                    "hr": thr_dir / tr["tile_file"],
-                    "lr": tlr_dir / tr["tile_file"],
-                    "out_hr": thr_dir / tr["tile_file"],
-                    "out_lr": None,
-                    "full_hr": hr_dir / tr["source_frame"],
-                    "full_lr": lr_dir / tr["source_frame"],
-                    "x": tr["x"],
-                    "y": tr["y"],
-                    "group": name_tag,
+                tot_clean_s = inline_clean_sec + dt_df
+                clean_stats = {
+                    "backend": "celpurify",
+                    "temporal_frames_max": temporal_frames,
+                    "mean_temporal_T": round(mean_t, 2),
+                    "temporal_T_histogram": {str(k): v for k, v in sorted(temporal_t_hist.items())},
+                    "total": len(kept_tiles),
+                    "cleaned": len(kept_tiles),
+                    "inline_tiles_cleaned": inline_clean_tiles,
+                    "whole_frame_context_tiles": len(kept_tiles),
+                    "standalone_tiles": 0,
+                    "color_matcher": color_matcher,
+                    "use_bgcc": use_bgcc,
+                    "defringe_enabled": want_df,
+                    "defringe_strength": df_str,
+                    "defringe_params": (df_stats["defringe_params"] if df_stats is not None else {}),
+                    "celpurify_bgcc_sec": round(inline_clean_sec, 2),
+                    "defringe_sec": round(dt_df, 2),
+                    "elapsed_sec": round(tot_clean_s, 2),
+                    "tiles_per_sec": round(inline_clean_tiles / max(1e-3, tot_clean_s), 2),
                 }
-                for tr in kept_tiles
-            ]
-            clean_stats = cleaner.clean_records(
-                c_recs, resume=False, batch_size=8, scale=args.scale,
-                defringe=want_df, defringe_strength=df_str,
-                on_progress=lambda d_n, tot_n, dt_c: telem.progress(d_n, tot_n, rate=d_n / max(1e-3, dt_c), unit="tiles/s", metrics={"cleaner_tps": round(d_n / max(1e-3, dt_c), 2)}),
-            )
-            hr_cleaned = True
-            _log(
-                f"[7/7] Native GPU HR Clean (GateRV3->FastPrism576->BGCCv4{'->OpticalDeFringe' if want_df else ''}): "
-                f"{clean_stats['cleaned']} tiles ({clean_stats['whole_frame_context_tiles']} whole-frame halo) "
-                f"in {clean_stats['elapsed_sec']:.1f}s ({clean_stats['tiles_per_sec']:.1f} tiles/s)"
-            )
+                hr_cleaned = True
+                telem.progress(len(kept_tiles), len(kept_tiles), rate=clean_stats["tiles_per_sec"], unit="tiles/s")
+                cm_lbl = {"celcolor": "->CelColorV2.6", "bgcc": "->BGCCv4", "none": ""}.get(color_matcher, "")
+                _log(
+                    f"[7/7] Native GPU HR Clean (CelPurify-T V2 tile-temporal mean_T={mean_t:.2f}"
+                    f"{cm_lbl}{'->OpticalDeFringeV6' if want_df else ''}): "
+                    f"{len(kept_tiles)} kept ({inline_clean_tiles} inline) tiles "
+                    f"in {tot_clean_s:.1f}s ({clean_stats['tiles_per_sec']:.1f} tiles/s)"
+                )
+            else:
+                cleaner = models_bundle.get("cleaner") if models_bundle is not None else None
+                if (
+                    cleaner is None
+                    or getattr(cleaner, "backend", None) != cleaner_backend
+                    or getattr(cleaner, "color_matcher", None) != color_matcher
+                ):
+                    cleaner = CelEngineCleaner(
+                        device=args.device,
+                        tile_size=args.tile_size,
+                        compile_models=not bool(getattr(args, "no_compile", False)),
+                        defringe=want_df,
+                        defringe_strength=df_str,
+                        n_tiles_hint=(0 if models_bundle is not None else len(kept_tiles)),
+                        backend=cleaner_backend,
+                        celpurify_weights=celpurify_weights,
+                        temporal_frames=temporal_frames,
+                        use_bgcc=use_bgcc,
+                        color_matcher=color_matcher,
+                        celcolor_weights=celcolor_weights,
+                    )
+                    if models_bundle is not None:
+                        models_bundle["cleaner"] = cleaner
+                c_recs = [
+                    {
+                        "hr": thr_dir / tr["tile_file"],
+                        "lr": tlr_dir / tr["tile_file"],
+                        "out_hr": thr_dir / tr["tile_file"],
+                        "out_lr": None,
+                        "full_hr": hr_dir / tr["source_frame"],
+                        "full_lr": lr_dir / tr["source_frame"],
+                        "x": tr["x"],
+                        "y": tr["y"],
+                        "group": name_tag,
+                    }
+                    for tr in kept_tiles
+                ]
+                clean_stats = cleaner.clean_records(
+                    c_recs, resume=False, batch_size=8, scale=args.scale,
+                    defringe=want_df, defringe_strength=df_str,
+                    on_progress=lambda d_n, tot_n, dt_c: telem.progress(d_n, tot_n, rate=d_n / max(1e-3, dt_c), unit="tiles/s", metrics={"cleaner_tps": round(d_n / max(1e-3, dt_c), 2)}),
+                )
+                hr_cleaned = True
+                cm_lbl = {"celcolor": "->CelColorV2.6", "bgcc": "->BGCCv4", "none": ""}.get(color_matcher, "")
+                _log(
+                    f"[7/7] Native GPU HR Clean (Legacy GateRV3->FastPrism576{cm_lbl}{'->OpticalDeFringeV6' if want_df else ''}): "
+                    f"{clean_stats['cleaned']} tiles ({clean_stats['whole_frame_context_tiles']} whole-frame halo) "
+                    f"in {clean_stats['elapsed_sec']:.1f}s ({clean_stats['tiles_per_sec']:.1f} tiles/s)"
+                )
 
         if args.contact_sheet and kept_tiles:
-            _make_contact_sheet(kept_tiles, thr_dir, tlr_dir, out / "contact_sheet_v7.jpg", max_cells=16)
+            _make_contact_sheet(kept_tiles, thr_dir, tlr_dir, out / "contact_sheet_v8.jpg", max_cells=16)
 
         dt = time.perf_counter() - t0
         manifest = {
             "status": "complete",
-            "version": "celengine_v7",
+            "version": "celengine_v8",
             "hr_cleaned": hr_cleaned,
             "cleaner_stats": clean_stats,
             "config": {
@@ -688,6 +887,8 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
                 "burst_radius": rad,
                 "dedup_sim": args.dedup_sim,
                 "hr_cleaned": hr_cleaned,
+                "cleaner": cleaner_backend,
+                "temporal_frames": temporal_frames,
                 "precision": 0,
             },
             "hr_info": asdict(hr_meta),
@@ -705,6 +906,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
             "rejected": rejected_counts,
             "mean_edge_ncc": round(float(np.mean([s["edge_ncc"] for s in kept_seqs])), 4) if kept_seqs else 0.0,
             "mean_bend_p99_px": round(float(np.mean([s["bend_p99_px"] for s in kept_seqs])), 4) if kept_seqs else 0.0,
+            "mean_bend_p95_80_px": round(float(np.mean([s.get("bend_p95_80_px", 0.0) for s in kept_seqs])), 4) if kept_seqs else 0.0,
             "elapsed_sec": round(dt, 2),
             "sequences": kept_seqs,
             "tiles": kept_tiles,
@@ -712,7 +914,7 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
         (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         align_keep = {
             "source": name_tag,
-            "generator": "celengine_v7",
+            "generator": "celengine_v8",
             "kept": [s["file"] for s in kept_seqs],
             "set_aside": {},
             "exact_borders": True,
@@ -727,13 +929,14 @@ def _cmd_build(args, models_bundle: dict | None = None, batch_telemetry_hook=Non
             "lr_telecine_rescues": lr_rescues_count,
             "mean_edge_ncc": manifest["mean_edge_ncc"],
             "mean_bend_p99_px": manifest["mean_bend_p99_px"],
+            "mean_bend_p95_80_px": manifest["mean_bend_p95_80_px"],
             "hr_cleaned": hr_cleaned,
             "rejected": rejected_counts,
         })
         _log(
-            f"CelEngine V7 Build COMPLETE in {dt:.1f}s | pairs={len(kept_seqs)}/{len(shots)} | "
+            f"CelEngine V8 Build COMPLETE in {dt:.1f}s | pairs={len(kept_seqs)}/{len(shots)} | "
             f"tiles={len(kept_tiles)} (dedup -{n_dedup_dropped}, lr_rescues={lr_rescues_count}) | mean_ncc={manifest['mean_edge_ncc']:.3f} | "
-            f"mean_bend99={manifest['mean_bend_p99_px']:.3f}px | rejected={rejected_counts} -> {out}"
+            f"mean_bend99={manifest['mean_bend_p99_px']:.3f}px b95_80={manifest['mean_bend_p95_80_px']:.3f}px | rejected={rejected_counts} -> {out}"
         )
         return 0
     except Exception as exc:
@@ -754,7 +957,7 @@ def _cmd_bench(args):
     dev = torch.device(args.device)
 
     print("=" * 100)
-    print("CELENGINE V7 REPRODUCIBLE LIVE BENCHMARK SUITE (100% THROUGH PRODUCTION MODULES)")
+    print("CELENGINE V8 REPRODUCIBLE LIVE BENCHMARK SUITE (100% THROUGH PRODUCTION MODULES)")
     print("=" * 100)
 
     flow = SeaRaftFlow(device=dev, bf16=True, iters=3)
@@ -768,7 +971,7 @@ def _cmd_bench(args):
     # ------------------------------------------------------------------
     # TABLE 1: 7-Source-Kind Live Aligner Head-to-Head vs Bendel RIFE!
     # ------------------------------------------------------------------
-    print("\n[TABLE 1] V7 SPECTRAL-TRIHARMONIC LCN TPS B-SPLINE ESM ALIGNER vs BENDEL RIFE ACROSS ALL 7 SOURCE KINDS (LIVE DECODED)")
+    print("\n[TABLE 1] V8 SPECTRAL-TRIHARMONIC WIENER-LCN TPS B-SPLINE ESM ALIGNER vs BENDEL RIFE ACROSS ALL 7 SOURCE KINDS (LIVE DECODED)")
     sources = [
         ("dp_ova_ep07", "Standard DVD", False),
         ("orange_road_ep11", "DVD (Re-export p2)", False),
@@ -778,7 +981,7 @@ def _cmd_bench(args):
         ("ako_ld", "LaserDisc", True),
         ("mononoke_vhs_r", "VHS Tape", True),
     ]
-    print(f"  {'Source':22s} {'Kind':19s} {'Ref':3s} | {'V7 NCC':7s} {'Bend99':7s} {'Jacobian':11s} {'ms/fr':6s} | {'Bendel NCC':10s} {'Delta':7s}")
+    print(f"  {'Source':22s} {'Kind':19s} {'Ref':3s} | {'V8 NCC':7s} {'Bend99':7s} {'Jacobian':11s} {'ms/fr':6s} | {'Bendel NCC':10s} {'Delta':7s}")
     print("  " + "-" * 100)
     t1_v5, t1_ref, t1_b99, t1_ms = [], [], [], []
     for src, kind, is_ana in sources:
@@ -819,13 +1022,13 @@ def _cmd_bench(args):
             print(f"  {src:22s} {kind:19s} {ref_prec:3s} | {m5:7.3f} {np.mean(s_b99):6.3f}p {min(jlo_l):.2f}..{max(jhi_l):.2f} {np.mean(s_ms):6.1f} | {mr:10.3f} {m5-mr:+7.3f}")
             t1_v5.extend(s_v5); t1_ref.extend(s_ref); t1_b99.extend(s_b99); t1_ms.extend(s_ms)
     print("  " + "-" * 96)
-    print(f"  OVERALL ({len(t1_v5)} live frames): V7 NCC={np.mean(t1_v5):.3f} vs Bendel={np.mean(t1_ref):.3f} ({np.mean(t1_v5)-np.mean(t1_ref):+.3f}) | "
+    print(f"  OVERALL ({len(t1_v5)} live frames): V8 NCC={np.mean(t1_v5):.3f} vs Bendel={np.mean(t1_ref):.3f} ({np.mean(t1_v5)-np.mean(t1_ref):+.3f}) | "
           f"mean bend99={np.mean(t1_b99):.3f} px | mean={np.mean(t1_ms):.1f} ms/frame")
 
     # ------------------------------------------------------------------
-    # TABLE 2: V7 +-4 Burst Symmetric-Wiener Peak-Box Exact-Frame Lock!
+    # TABLE 2: V8 +-4 Burst Symmetric-Wiener Peak-Box + Ghost-Guard Exact-Frame Lock!
     # ------------------------------------------------------------------
-    print("\n[TABLE 2] V7 +-4 BURST SYMMETRIC-WIENER PEAK-BOX EXACT-FRAME LOCK, WRONG-MOMENT RECOVERY & TELECINE BLEND REJECTION")
+    print("\n[TABLE 2] V8 +-4 BURST SYMMETRIC-WIENER PEAK-BOX + GHOST-GUARD EXACT-FRAME LOCK & TELECINE BLEND REJECTION")
     mp_or = ex_dir / "orange_road_ep11" / "manifest.json"
     if mp_or.exists():
         mj = json.loads(mp_or.read_text(encoding="utf-8"))
@@ -920,7 +1123,7 @@ def _cmd_bench(args):
         run_qc_v5(qc_srcs, ex_dir=ex_dir, out_dir=out / "qc_live", limit=15, workers=10, gpu_batch=8, device=args.device)
 
     print("\n" + "=" * 100)
-    print(f"CelEngine V7 Live Benchmark Suite COMPLETE -> {out}")
+    print(f"CelEngine V8 Live Benchmark Suite COMPLETE -> {out}")
     print("=" * 100)
     return 0
 
@@ -987,9 +1190,15 @@ def _cmd_batch(args):
             no_dedup=bool(args.no_dedup),
             no_nvdec=bool(args.no_nvdec),
             clean=bool(args.clean),
+            cleaner=str(getattr(args, "cleaner", "celpurify")),
+            temporal_frames=int(getattr(args, "temporal_frames", 9)),
+            celpurify_weights=getattr(args, "celpurify_weights", None),
+            color_matcher=str(getattr(args, "color_matcher", "celcolor")),
+            celcolor_weights=getattr(args, "celcolor_weights", None),
+            no_bgcc=bool(getattr(args, "no_bgcc", False)),
             no_compile=bool(args.no_compile),
             no_defringe=bool(getattr(args, "no_defringe", False)),
-            defringe_strength=float(getattr(args, "defringe_strength", 0.85)),
+            defringe_strength=float(getattr(args, "defringe_strength", 0.80)),
             contact_sheet=bool(args.contact_sheet),
             resume=bool(args.resume),
             json_log=bool(getattr(args, "json_log", False)),
@@ -1206,13 +1415,21 @@ def _cmd_collect(args):
             }
         else:
             want_df = not bool(getattr(args, "no_defringe", False))
-            df_str = float(getattr(args, "defringe_strength", 0.85))
+            df_str = float(getattr(args, "defringe_strength", 0.80))
+            cm_co, cw_co = _resolve_color_matcher(args)
             cleaner = CelEngineCleaner(
                 device=args.device,
                 tile_size=args.tile_size,
                 compile_models=not bool(args.no_compile),
                 defringe=want_df,
                 defringe_strength=df_str,
+                n_tiles_hint=len(clean_queue),
+                backend=str(getattr(args, "cleaner", "celpurify")),
+                celpurify_weights=getattr(args, "celpurify_weights", None),
+                temporal_frames=int(getattr(args, "temporal_frames", 9)),
+                use_bgcc=(cm_co != "none"),
+                color_matcher=cm_co,
+                celcolor_weights=cw_co,
             )
             clean_stats = cleaner.clean_records(
                 clean_queue,
@@ -1232,7 +1449,7 @@ def _cmd_collect(args):
 
     dt = time.perf_counter() - t0
     summary = {
-        "version": "celengine_v7",
+        "version": "celengine_v8",
         "hr_cleaned": bool(args.clean),
         "cleaner_stats": clean_stats,
         "elapsed_sec": round(dt, 2),
@@ -1244,12 +1461,12 @@ def _cmd_collect(args):
     }
     (out_dir / "dataset_manifest.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     telem.complete({"total_tiles_in": total_in, "total_tiles_kept": total_kept, "cross_ep_dups_dropped": total_dup, "hr_cleaned": bool(args.clean)})
-    print(f"CelEngine V5 Collect COMPLETE in {dt:.1f}s | {total_kept}/{total_in} clean deduplicated tiles (hr_cleaned={bool(args.clean)}) -> {out_dir}")
+    print(f"CelEngine V8 Collect COMPLETE in {dt:.1f}s | {total_kept}/{total_in} clean deduplicated tiles (hr_cleaned={bool(args.clean)}) -> {out_dir}")
     return 0
 
 
 def _cmd_clean(args):
-    """Standalone Native GPU HR Cleaner: GateRV3 -> FastPrism576 (+32px real halo) -> Whole-Frame Batched BGCCv4.
+    """Standalone Native GPU HR Cleaner: Portable CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> V6.0 Surgical Optical De-Fringe.
 
     Accepts either:
       - An episode export folder containing `tiles_cleaned/{hr,lr}` (auto-detects `aligned_full/`!)
@@ -1274,15 +1491,24 @@ def _cmd_clean(args):
         af_dir = None
 
     telem = JobTelemetry(out_dir, f"clean:{in_dir.name}", stages_total=1, json_stdout=bool(getattr(args, "json_log", False)))
-    telem.start_stage("clean_hr", 1, total=len(list(hr_dir.glob("*.png"))), unit="tiles")
+    n_clean_pngs = len(list(hr_dir.glob("*.png")))
+    telem.start_stage("clean_hr", 1, total=n_clean_pngs, unit="tiles")
     want_df = not bool(getattr(args, "no_defringe", False))
-    df_str = float(getattr(args, "defringe_strength", 0.85))
+    df_str = float(getattr(args, "defringe_strength", 0.80))
+    cm_cl, cw_cl = _resolve_color_matcher(args)
     cleaner = CelEngineCleaner(
         device=args.device,
         tile_size=args.tile_size,
         compile_models=not bool(args.no_compile),
         defringe=want_df,
         defringe_strength=df_str,
+        n_tiles_hint=n_clean_pngs,
+        backend=str(getattr(args, "cleaner", "celpurify")),
+        celpurify_weights=getattr(args, "celpurify_weights", None),
+        temporal_frames=int(getattr(args, "temporal_frames", 9)),
+        use_bgcc=(cm_cl != "none"),
+        color_matcher=cm_cl,
+        celcolor_weights=cw_cl,
     )
     out_hr = out_dir / "hr"
     out_lr = None if args.hr_only else (out_dir / "lr")
@@ -1301,7 +1527,7 @@ def _cmd_clean(args):
     )
     telem.complete({"hr_cleaned": True, **stats})
     print(
-        f"CelEngine V5 Clean COMPLETE in {stats['elapsed_sec']:.1f}s | "
+        f"CelEngine V8 Clean COMPLETE in {stats['elapsed_sec']:.1f}s | "
         f"cleaned={stats['cleaned']}/{stats['total']} ({stats['tiles_per_sec']:.1f} tiles/s) | "
         f"whole_frame_halo={stats['whole_frame_context_tiles']} standalone={stats['standalone_tiles']} skipped={stats['skipped_resume']} -> {out_dir}",
         flush=True,
@@ -1343,7 +1569,7 @@ def _cmd_defringe(args):
     )
     (out_dir / "defringe_manifest.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
     print(
-        f"CelEngine V5 Optical De-Fringe COMPLETE in {stats['elapsed_sec']:.1f}s | "
+        f"CelEngine V8 Optical De-Fringe COMPLETE in {stats['elapsed_sec']:.1f}s | "
         f"defringed={stats['defringed']} clean_passthrough={stats['clean_passthrough']} skipped={stats['skipped_resume']} "
         f"({stats['tiles_per_sec']:.1f} tiles/s) -> {out_dir}",
         flush=True,
@@ -1351,7 +1577,7 @@ def _cmd_defringe(args):
     return 0
 
 
-_LLM_GUIDE_TEMPLATE = """# CELENGINE V7 -- LLM OPERATIONAL SPEC
+_LLM_GUIDE_TEMPLATE = """# CELENGINE V8 -- LLM OPERATIONAL SPEC
 python: {python_cmd}
 cli:    {cli_path}
 
@@ -1363,8 +1589,8 @@ cli:    {cli_path}
   auto-handles pillarbox/letterbox crop, squeezed 16:9 PAL/NTSC SAR/DAR, VFR PTS seek,
   mixed 23.976/25/29.97 FPS slope, 10-bit H.264/HEVC, split films, eyecatches, LaserDisc & VHS.
 - Set `"analog": true` (or `--analog`) for LaserDisc/VHS/tape (auto-detected if LR name matches vhs|laserdisc|_ld|tape).
-- Optional HR cleaning (`--clean` / `clean`) uses Bendel's VSR-Dataset-Creator (set `CELENGINE_VSR_DIR` if not installed in env);
-  all other commands (`build`, `batch`, `collect`, `defringe`, `queue`, `status`, `match`, `qc`, `guide`) run standalone without it.
+- Default HR cleaning (`--clean` / `clean`) is 100% self-contained (CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> V6.0 Surgical Optical De-Fringe) with ZERO external VSR-Dataset-Creator dependency;
+  VSR-Dataset-Creator is only needed if opting into `--cleaner legacy` or `--color-matcher bgcc`.
 
 ## AUTONOMOUS MULTI-SHOW / MULTI-FORMAT PIPELINE (RECOMMENDED FOR DOZENS OF VIDEOS)
 # 1. Queue shows/formats into one validated jobs.json (repeat with --append):
@@ -1384,10 +1610,10 @@ cli:    {cli_path}
   build "<HR_VIDEO>" "<LR_VIDEO>" --out <OUT_DIR> --name <slug> [--analog] --clean --contact-sheet --resume
 
 ## STANDALONE GPU CLEANER & OPTICAL DE-FRINGE
-  # Full GPU clean (GateRV3 -> FastPrism576 +32px halo -> Whole-Frame BGCCv4 -> Auto GPU Optical De-Fringe & De-Rim):
-  clean <episode_or_tiles_dir> --out <OUT_DIR> --hardlink --resume [--no-defringe] [--defringe-strength 0.85]
-  # Optical de-fringe + warm-rim fix ONLY on already-cleaned HR tile folders (0s model load, ~250 tiles/s, clean shows pass through untouched):
-  defringe <cleaned_dataset_dir> --out <OUT_DIR> --hardlink --resume [--strength 0.85]
+  # Full GPU clean (CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> V6.0 Surgical Optical De-Fringe):
+  clean <episode_or_tiles_dir> --out <OUT_DIR> --hardlink --resume [--color-matcher celcolor|bgcc|none] [--no-defringe] [--defringe-strength 0.80]
+  # Optical de-fringe + de-halation ONLY on already-cleaned HR tile folders (0s model load, ~250 tiles/s, clean shows pass through untouched):
+  defringe <cleaned_dataset_dir> --out <OUT_DIR> --hardlink --resume [--strength 0.80]
 
 ## LIVE OBSERVABILITY (RUN ANYTIME DURING BACKGROUND RUNS)
   status <EXPORTS_DIR_OR_JOB_DIR> [--json] [--tail-events 10]
@@ -1428,7 +1654,7 @@ def _cmd_guide(args):
     guide_text = _LLM_GUIDE_TEMPLATE.format(python_cmd=python_cmd, cli_path=cli_path)
     if args.json:
         payload = {
-            "version": "celengine_v7",
+            "version": "celengine_v8",
             "python": python_cmd,
             "cli": cli_path,
             "invariants": {"hr_tile_px": 512, "lr_tile_px": 256, "no_double_clean_key": "hr_cleaned", "isolated_flag": "-I"},
@@ -1563,7 +1789,7 @@ def _cmd_status(args):
 
 def main():
     p = argparse.ArgumentParser(
-        description="CelEngine V7 -- End-to-End GPU-Native Anime Dataset Engine (run `celengine_cli.py guide` for LLM operational spec)"
+        description="CelEngine V8 -- End-to-End GPU-Native Anime Dataset Engine (run `celengine_cli.py guide` for LLM operational spec)"
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1613,7 +1839,7 @@ def main():
     p_m.add_argument("--device", default="cuda")
     p_m.set_defaults(func=_cmd_match)
 
-    p_b = sub.add_parser("build", help="Full V7 end-to-end pipeline: Multi-NVDEC Scan -> 2-Pass VFR DP -> Keyframe-Split Bursts -> Joint LR+-1 Rescue -> Spectral-Triharmonic LCN Align -> GPU Tiler")
+    p_b = sub.add_parser("build", help="Full V8 end-to-end pipeline: Multi-NVDEC Scan -> 2-Pass VFR DP -> Raw-NV12 Bursts -> Joint Rescue + Ghost Guard -> Wiener-LCN Align -> GPU Tiler")
     p_b.add_argument("hr_video")
     p_b.add_argument("lr_video")
     p_b.add_argument("--out", required=True)
@@ -1629,9 +1855,15 @@ def main():
     p_b.add_argument("--no-tiles", action="store_true")
     p_b.add_argument("--no-dedup", action="store_true")
     p_b.add_argument("--no-nvdec", action="store_true")
-    p_b.add_argument("--clean", action="store_true", help="Run native GPU HR Cleaner (GateRV3->FastPrism576->BGCCv4->OpticalDeFringe) on surviving 512x512 tiles")
-    p_b.add_argument("--no-defringe", action="store_true", help="Disable automatic Stage 3.5 GPU optical de-fringe & warm-rim fix during --clean")
-    p_b.add_argument("--defringe-strength", type=float, default=0.85, help="Optical de-fringe & warm-rim strength (default 0.85, subtle Bendel-style)")
+    p_b.add_argument("--clean", action="store_true", help="Run native GPU HR Cleaner (default: CelPurify-T V2 tile-temporal T<=9 -> CelColor V2.6 -> OpticalDeFringe V6)")
+    p_b.add_argument("--cleaner", choices=["celpurify", "legacy"], default="celpurify", help="HR cleaner backend: 'celpurify' (default, 3.83M T<=9) or 'legacy' (GateRV3+FastPrism576)")
+    p_b.add_argument("--temporal-frames", type=int, choices=[1, 3, 5, 7, 9], default=9, help="Max surrounding HR frames used per tile in CelPurify-T V2 (default 9)")
+    p_b.add_argument("--celpurify-weights", default=None, help="Optional custom CelPurify-T V2 weights path (.safetensors/.pt)")
+    p_b.add_argument("--color-matcher", choices=["celcolor", "bgcc", "none"], default="celcolor", help="Color matcher: 'celcolor' (default portable CelColor V2.6), 'bgcc' (legacy BGCCv4), or 'none'")
+    p_b.add_argument("--celcolor-weights", default=None, help="Optional custom CelColor V2.6 weights path (.safetensors/.pt)")
+    p_b.add_argument("--no-bgcc", action="store_true", help="Deprecated alias for --color-matcher none")
+    p_b.add_argument("--no-defringe", action="store_true", help="Disable automatic Stage 3.5 GPU V6.0 surgical optical de-fringe during --clean")
+    p_b.add_argument("--defringe-strength", type=float, default=0.80, help="Optical de-fringe & de-halation strength (default 0.80)")
     p_b.add_argument("--no-compile", action="store_true", help="Disable Triton CUDA-Graph compilation for cleaner (faster startup for tiny test runs)")
     p_b.add_argument("--contact-sheet", action="store_true", help="Save 1:1 + 3x Outline-Only visual inspection contact_sheet_v5.jpg")
     p_b.add_argument("--resume", action="store_true", help="Skip if output manifest.json is already complete")
@@ -1650,9 +1882,15 @@ def main():
     p_ba.add_argument("--max-shots", type=int, default=0)
     p_ba.add_argument("--no-dedup", action="store_true")
     p_ba.add_argument("--no-nvdec", action="store_true")
-    p_ba.add_argument("--clean", action="store_true", help="Run native GPU HR Cleaner inside each job (shares ONE compiled cleaner across all jobs)")
+    p_ba.add_argument("--clean", action="store_true", help="Run native GPU HR Cleaner inside each job (shares ONE cleaner across all jobs)")
+    p_ba.add_argument("--cleaner", choices=["celpurify", "legacy"], default="celpurify")
+    p_ba.add_argument("--temporal-frames", type=int, choices=[1, 3, 5, 7, 9], default=9)
+    p_ba.add_argument("--celpurify-weights", default=None)
+    p_ba.add_argument("--color-matcher", choices=["celcolor", "bgcc", "none"], default="celcolor")
+    p_ba.add_argument("--celcolor-weights", default=None)
+    p_ba.add_argument("--no-bgcc", action="store_true")
     p_ba.add_argument("--no-defringe", action="store_true", help="Disable Stage 3.5 optical de-fringe during --clean")
-    p_ba.add_argument("--defringe-strength", type=float, default=0.85)
+    p_ba.add_argument("--defringe-strength", type=float, default=0.80)
     p_ba.add_argument("--no-compile", action="store_true")
     p_ba.add_argument("--contact-sheet", action="store_true")
     p_ba.add_argument("--resume", action="store_true")
@@ -1664,9 +1902,15 @@ def main():
     p_co.add_argument("--input", required=True, help="Root folder of CelEngine V5 exported shows/episodes")
     p_co.add_argument("--out", required=True, help="Final training dataset directory (writes hr/, lr/, dataset_manifest.json)")
     p_co.add_argument("--dedup-sim", type=float, default=0.984, help="Cross-episode DINOv2 cosine dedup threshold")
-    p_co.add_argument("--clean", action="store_true", help="Clean surviving unique tiles with native GPU HR Cleaner (+32px halo + BGCCv4 + OpticalDeFringe)")
+    p_co.add_argument("--clean", action="store_true", help="Clean surviving unique tiles with native GPU HR Cleaner (default: CelPurify-T V2 -> CelColor V2.6 -> OpticalDeFringe V6)")
+    p_co.add_argument("--cleaner", choices=["celpurify", "legacy"], default="celpurify")
+    p_co.add_argument("--temporal-frames", type=int, choices=[1, 3, 5, 7, 9], default=9)
+    p_co.add_argument("--celpurify-weights", default=None)
+    p_co.add_argument("--color-matcher", choices=["celcolor", "bgcc", "none"], default="celcolor")
+    p_co.add_argument("--celcolor-weights", default=None)
+    p_co.add_argument("--no-bgcc", action="store_true")
     p_co.add_argument("--no-defringe", action="store_true", help="Disable Stage 3.5 optical de-fringe during --clean")
-    p_co.add_argument("--defringe-strength", type=float, default=0.85)
+    p_co.add_argument("--defringe-strength", type=float, default=0.80)
     p_co.add_argument("--no-compile", action="store_true")
     p_co.add_argument("--tile-size", type=int, default=512)
     p_co.add_argument("--hardlink", action="store_true", help="Hardlink LR (and already-cleaned HR) PNGs instead of copying (instant, zero extra disk space)")
@@ -1675,10 +1919,16 @@ def main():
     p_co.add_argument("--device", default="cuda")
     p_co.set_defaults(func=_cmd_collect)
 
-    p_cl = sub.add_parser("clean", help="Standalone Native GPU HR Cleaner (GateRV3 -> FastPrism576 +32px Halo -> Whole-Frame Batched BGCCv4)")
+    p_cl = sub.add_parser("clean", help="Standalone Native GPU HR Cleaner (default: CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> OpticalDeFringe V6)")
     p_cl.add_argument("input_dir", help="Episode dir (containing tiles_cleaned/) OR tile dir (containing hr/ and lr/)")
     p_cl.add_argument("--out", required=True, help="Output directory (writes 512x512 hr/ and untouched 256x256 lr/)")
-    p_cl.add_argument("--aligned-full", default=None, help="Optional explicit aligned_full/ dir for +32px real halo + whole-frame BGCCv4 (auto-detected if omitted)")
+    p_cl.add_argument("--cleaner", choices=["celpurify", "legacy"], default="celpurify")
+    p_cl.add_argument("--temporal-frames", type=int, choices=[1, 3, 5, 7, 9], default=9)
+    p_cl.add_argument("--celpurify-weights", default=None)
+    p_cl.add_argument("--color-matcher", choices=["celcolor", "bgcc", "none"], default="celcolor")
+    p_cl.add_argument("--celcolor-weights", default=None)
+    p_cl.add_argument("--no-bgcc", action="store_true")
+    p_cl.add_argument("--aligned-full", default=None, help="Optional explicit aligned_full/ dir for +32px real halo + whole-frame color context (auto-detected if omitted)")
     p_cl.add_argument("--no-whole-frame", action="store_true", help="Disable auto-detected aligned_full/ whole-frame context (use standalone 512x512 reflect-pad mode)")
     p_cl.add_argument("--tile-size", type=int, default=512)
     p_cl.add_argument("--batch", type=int, default=8)
@@ -1686,16 +1936,16 @@ def main():
     p_cl.add_argument("--hardlink", action="store_true", help="Hardlink untouched 256x256 lr/ PNGs instead of copying")
     p_cl.add_argument("--resume", action="store_true", help="Skip already-cleaned tiles in --out/hr")
     p_cl.add_argument("--no-compile", action="store_true")
-    p_cl.add_argument("--no-defringe", action="store_true", help="Disable Stage 3.5 optical de-fringe & warm-rim fix")
-    p_cl.add_argument("--defringe-strength", type=float, default=0.85)
+    p_cl.add_argument("--no-defringe", action="store_true", help="Disable Stage 3.5 optical de-fringe & de-halation")
+    p_cl.add_argument("--defringe-strength", type=float, default=0.80)
     p_cl.add_argument("--json-log", action="store_true")
     p_cl.add_argument("--device", default="cuda")
     p_cl.set_defaults(func=_cmd_clean)
 
-    p_df = sub.add_parser("defringe", help="Standalone GPU Surgical Optical De-Fringe & De-Rim on already-cleaned HR tiles (0s model load)")
+    p_df = sub.add_parser("defringe", help="Standalone GPU V6.0 Surgical Optical De-Fringe & De-Halation on already-cleaned HR tiles (0s model load)")
     p_df.add_argument("input_dir", help="Dataset dir (hr/ + lr/) or HR tile dir")
     p_df.add_argument("--out", required=True, help="Output directory")
-    p_df.add_argument("--strength", type=float, default=0.85, help="Subtlety strength (default 0.85)")
+    p_df.add_argument("--strength", type=float, default=0.80, help="Subtlety strength (default 0.80)")
     p_df.add_argument("--batch", type=int, default=16)
     p_df.add_argument("--hr-only", action="store_true")
     p_df.add_argument("--hardlink", action="store_true", help="Hardlink LR and clean-passthrough HR tiles")

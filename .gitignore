@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 celengine/weights/*
 !celengine/weights/v5_qc_weights.json
+!celengine/weights/celpurify_v2_prod.safetensors
+!celengine/weights/celcolor_v2_prod.safetensors
+celengine/weights/_inductor_cache/
+celengine/weights/_triton_cache/
