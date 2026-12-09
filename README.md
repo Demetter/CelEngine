@@ -48,6 +48,7 @@ using bundled portable weights: **CelPurify-T V2** (up to 9-frame tile-temporal 
 - Python packages, see `requirements.txt`: `torch`, `numpy`, `opencv-python`, `safetensors` (`triton-windows` is only needed if opting into `--cleaner legacy`)
 - **Bundled portable cleaning weights (included in `celengine/weights/`, zero external repo required for `--clean` / `clean`):**
   - `celpurify_v2_prod.safetensors` (14.6 MB — CelPurify-T V2 tile-temporal cleaner, `T <= 9`)
+  - `celpurify_v3_prod.safetensors` (14.8 MB — CelPurify-T V3, the newer cleaner: neighbouring frames are lined up per pixel before they are merged; see "CelPurify-T V3" below)
   - `celcolor_v2_prod.safetensors` (4.0 MB — CelColor V2.6 whole-frame pure-color matcher)
 - **Optional (only if opting into `--cleaner legacy` or `--color-matcher bgcc`):** [VSR-Dataset-Creator](https://github.com/bendelmusic/VSR-Dataset-Creator) by Bendel
   with its model files (`1x_bndl_animedenoise_v3.safetensors`, `prism_h264_scunet.safetensors`, `2x_bndl_anicc.safetensors`).
@@ -82,6 +83,30 @@ python -I celengine_cli.py build "bluray.mkv" "dvd.mkv" --out "exports\show_ep01
 ```
 
 Add `--analog` for LaserDisc or VHS, `--tile-size 768` for 768 px / 384 px pairs, and `--clean` to run the built-in cleaner (`CelPurify-T V2 -> Whole-Frame CelColor V2.6 -> DeFringe V6.0`) inline. Useful cleaning flags: `--temporal-frames {1,3,5,7,9}` (default `9`), `--color-matcher {celcolor,bgcc,none}` (default `celcolor`), `--cleaner {celpurify,legacy}` (default `celpurify`), `--defringe-strength 0.80`, `--no-defringe`.
+
+### CelPurify-T V3
+
+The V3 cleaner weights are bundled beside V2. `build`, `batch`, `collect` and `clean` still load V2 unless told
+otherwise; pass `--celpurify-weights celengine/weights/celpurify_v3_prod.safetensors` to use V3 (the loader
+detects the version from the file).
+
+To run the cleaner on your own pictures:
+
+```python
+import torch
+from celengine.celpurify import load_celpurify
+
+model = load_celpurify()            # V3; load_celpurify_v2() loads V2
+x = torch.rand(1, 3, 1080, 1920)    # RGB in 0..1: [B, 3, H, W] for one frame,
+                                    # or [B, T, 3, H, W] for T = 3, 5, 7 or 9 consecutive frames (the middle one is cleaned)
+x = x.to(next(model.parameters()))  # same device and precision as the model (half precision on a GPU)
+with torch.inference_mode():
+    y = model(x).clamp(0, 1)        # [B, 3, H, W]
+```
+
+Any height and width work: a size that is not a multiple of 16 is mirror-padded at the bottom / right inside
+the model and cropped back. When saving to 8 bit, round (`(y * 255).round()`); cutting off the decimals darkens
+the picture by half a level.
 
 A whole library:
 

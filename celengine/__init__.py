@@ -12,7 +12,16 @@ __version__ = "8.5.0"
 
 from .aligner import AlignDiagnostics, AlignMaps, CelEngineAligner
 from .celcolor import CELCOLOR_V2_WEIGHTS, CelColor, CelColorContext, load_celcolor
-from .celpurify import CELPURIFY_V2_WEIGHTS, CelPurifyV2, extract_aligned_tile_bursts_gpu, load_celpurify_v2
+from .celpurify import (
+    CELPURIFY_V2_WEIGHTS,
+    CELPURIFY_V3_WEIGHTS,
+    CELPURIFY_WEIGHTS,
+    CelPurifyV2,
+    CelPurifyV3,
+    extract_aligned_tile_bursts_gpu,
+    load_celpurify,
+    load_celpurify_v2,
+)
 from .cleaner import CelEngineCleaner, WholeFrameColorContext, defringe_folder_gpu, extract_context_patch_rgb
 from .decoder import (
     VideoMeta,
@@ -65,11 +74,14 @@ __all__ = [
     "BurstLockResult",
     "CELCOLOR_V2_WEIGHTS",
     "CELPURIFY_V2_WEIGHTS",
+    "CELPURIFY_V3_WEIGHTS",
+    "CELPURIFY_WEIGHTS",
     "CelColor",
     "CelColorContext",
     "CelEngineAligner",
     "CelEngineCleaner",
     "CelPurifyV2",
+    "CelPurifyV3",
     "ConvNeXtSmallBackbone",
     "DinoV2Reg",
     "JobTelemetry",
@@ -102,6 +114,7 @@ __all__ = [
     "format_status_table",
     "inspect_status",
     "load_celcolor",
+    "load_celpurify",
     "load_celpurify_v2",
     "match_shots_precise",
     "meta_color_flags",
